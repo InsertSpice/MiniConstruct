@@ -100,8 +100,10 @@ class VisualHandoffStoreMixin:
 
     async def visual_handoff_async(self, project_id, generation_id=None, workspace=None, *, materialize=False,
                                    strict=True, profile=None, read_only=False):
+        from starlette.concurrency import run_in_threadpool
+
         from miniconstruct.handoff_async import materialize_off_loop
-        result, materialize = self._visual_handoff_snapshot(project_id, generation_id, workspace,
+        result, materialize = await run_in_threadpool(self._visual_handoff_snapshot, project_id, generation_id, workspace,
             materialize=materialize, strict=strict, profile=profile, read_only=read_only)
         return await materialize_off_loop(materialize) if materialize else result
 
@@ -243,10 +245,6 @@ class VisualHandoffStoreMixin:
                     result.asset = handoff_asset(result.policy, path, metadata)
             else:
                 path, metadata = self._handoff_artifact(directory, take, source, result.policy)
-            # Publication may outlast a selection/reorder/delete; never serve stale authority.
-            latest = self.visual_handoff(project_id, generation_id, workspace, strict=False, profile=profile)
-            if latest.identity != result.identity:
-                raise invalid("Visual handoff source changed during extraction; refresh and retry")
             result.path = None if read_only else path
             if strategy == "tail_reference_continuation":
                 result.policy.tail_seconds = metadata["effectiveTailSeconds"]
@@ -257,6 +255,11 @@ class VisualHandoffStoreMixin:
                 raise invalid("Visual handoff unavailable; check or reattach source Take.") from exc
             result.status = "unavailable"
             result.warnings.append("Visual handoff omitted: extraction unavailable; check or reattach source Take.")
+        # Check outside the media-error fallback: a changed source requires a
+        # retry even for Auto, including when deletion interrupted extraction.
+        latest = self.visual_handoff(project_id, generation_id, workspace, strict=False, profile=profile)
+        if latest.identity != result.identity:
+            raise invalid("Visual handoff unavailable: source changed during extraction; refresh and retry")
         return result
 
     def _handoff_artifact(self, directory, take, source, policy):

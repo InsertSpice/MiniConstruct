@@ -17,7 +17,7 @@ export function createSavedPrompts({ root, api, getContext, getOutput, setOutput
   let loadedKey = "", loadingKey = "", loadError = "", errorKey = "", prompts = [], activeId = null, selectedId = null, busy = false, ticket = 0, limit = 100;
   const key = c => c?.projectId && c?.generationId ? `${c.projectId}/${c.generationId}` : "";
   const candidate = saved => ({ prompt: saved.prompt, authoringPath: saved.authoringPath, origin: "manual_edit",
-    sourceFingerprint: null, validation: null, generationStatus: "complete", savedPromptTarget: { key: key(getContext()), id: saved.id } });
+    sourceFingerprint: null, validation: null, generationStatus: "complete", savedPromptTarget: { key: key(getContext()), id: saved.id, expectedSha256: saved.sha256 } });
   const editTarget = output => output?.savedPromptTarget?.key === key(getContext()) ? output.savedPromptTarget.id : null;
 
   function sync() {
@@ -109,21 +109,24 @@ export function createSavedPrompts({ root, api, getContext, getOutput, setOutput
     const savedPromptId = asNew ? null : editTarget(output);
     // Manual edits copy this lineage reference. A successful save retargets those
     // descendants too, while independently generated/replaced candidates lack it.
-    const saveTarget = { key: target, id: editTarget(output) };
+    const saveTarget = { key: target, id: editTarget(output), expectedSha256: output.savedPromptTarget?.expectedSha256 };
     output.savedPromptTarget = saveTarget;
     busy = true; sync();
     try {
       const response = await api.saveH3Prompt(c.projectId, c.generationId,
         { prompt: output.prompt, authoringPath: output.authoringPath || "one_shot",
-          ...(asNew ? { saveAsNew: true } : savedPromptId ? { savedPromptId } : {}) });
-      saveTarget.id = response.activeSavedPromptId;
+          ...(asNew ? { saveAsNew: true } : savedPromptId ? { savedPromptId, expectedSha256: saveTarget.expectedSha256 } : {}) });
+      const saved = response.prompts.find(item => item.id === response.activeSavedPromptId);
+      saveTarget.id = saved.id;
+      saveTarget.expectedSha256 = saved.sha256;
       if (ticket === ownTicket && key(getContext()) === target) {
         apply(response, target, response.activeSavedPromptId);
-        const saved = prompts.find(item => item.id === response.activeSavedPromptId);
         notify(savedPromptId ? `Updated Save ${saved.saveNumber}` : response.alreadySaved
           ? `This exact H3 prompt is already saved as Save ${saved.saveNumber}.` : `Saved as Save ${saved.saveNumber}`);
       }
-    } catch (error) { notify(`Could not save H3 prompt: ${error.message}`); }
+    } catch (error) {
+      if (ticket === ownTicket && key(getContext()) === target) notify(`Could not save H3 prompt: ${error.message}`);
+    }
     finally {
       if (!saveTarget.id) {
         if (output.savedPromptTarget === saveTarget) delete output.savedPromptTarget;

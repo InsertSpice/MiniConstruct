@@ -1219,7 +1219,7 @@ class BenchmarkRunner:
             generated = await generate_workspace_prompts(request, self.client_factory)
         except LLMBackendError as exc:
             base.pop("_expectations")
-            error_result = {**base, "status": "error", "generationTransport": "non_streaming", "error": {"type": "provider", "message": str(exc), "statusCode": exc.status_code, "upstreamStatus": exc.upstream_status}}
+            error_result = {**base, "status": "error", "generationTransport": "non_streaming", "error": {"type": "provider", "category": exc.category, "message": exc.safe_message, "statusCode": exc.status_code, "upstreamStatus": exc.upstream_status}}
             if dialogue_evidence is not None:
                 error_result["dialogueResolution"] = dialogue_evidence
             return error_result
@@ -1420,7 +1420,7 @@ class BenchmarkRunner:
                 "effectiveRequest": _effective_request_parameters(expected_payload),
                 "latencyMs": round((time.perf_counter() - started) * 1000, 2),
                 "rawModelOutput": raw_outputs[-1] if raw_outputs else None,
-                "error": {"type": "provider_or_validation", "message": str(exc), "statusCode": exc.status_code, "upstreamStatus": exc.upstream_status},
+                "error": {"type": "provider_or_validation", "category": exc.category, "message": exc.safe_message, "statusCode": exc.status_code, "upstreamStatus": exc.upstream_status},
             })
             return base
 

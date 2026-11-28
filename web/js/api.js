@@ -1,11 +1,22 @@
 function failureDetail(data, status) {
-  const detail = data.detail;
-  if (Array.isArray(detail)) return detail.map(item => `${(item.loc || []).slice(1).join(".")}: ${item.msg}`).join("; ");
-  if (detail && typeof detail === "object" && typeof detail.message === "string") return detail.message;
-  if (detail && typeof detail === "object" && Array.isArray(detail.fields)) {
-    return detail.fields.map(item => `${item.path || "request"}: ${item.message || "invalid value"}`).join("; ") || detail.message;
+  const detail = data && typeof data === "object" ? data.detail : undefined;
+  if (Array.isArray(detail)) {
+    const fields = detail.filter(item => item && typeof item === "object")
+      .map(item => {
+        const location = Array.isArray(item.loc) ? item.loc.slice(1).filter(part => typeof part === "string" || typeof part === "number").join(".") : "request";
+        const message = typeof item.msg === "string" ? item.msg : "Invalid value";
+        return `${location || "request"}: ${message}`;
+      });
+    if (fields.length) return fields.join("; ");
   }
-  return typeof detail === "string" ? detail : `Request failed (${status})`;
+  if (detail && typeof detail === "object" && Array.isArray(detail.fields)) {
+    const fields = detail.fields.filter(item => item && typeof item === "object"
+        && typeof item.path === "string" && typeof item.message === "string")
+      .map(item => `${item.path || "request"}: ${item.message || "Invalid value"}`);
+    if (fields.length) return `${typeof detail.message === "string" && detail.message ? `${detail.message} ` : ""}${fields.join("; ")}`;
+  }
+  if (detail && typeof detail === "object" && typeof detail.message === "string" && detail.message) return detail.message;
+  return typeof detail === "string" && detail ? detail : `Request failed (${status})`;
 }
 
 function requestFailure(data, status) {
@@ -121,12 +132,12 @@ export const api = {
   clearUnavailableContinuations: (p, g) => request(selectionPath(p, g).replace(/selection$/, "continuation/unavailable"), undefined, "DELETE"),
   saveRendererSeedSettings: (p, g, body) => request(selectionPath(p, g).replace(/selection$/, "renderer-seed"), body, "PUT"),
   saveExecutionRouting: (p, g, body) => request(selectionPath(p, g).replace(/selection$/, "routing"), body, "PUT"),
-  uploadMedia: async (file, kind) => {
+  uploadMedia: async (file, kind, mimeType) => {
     const limits = { audio: 128, video: 512 };
     if (!limits[kind]) throw new Error("Choose an Audio or Video file.");
     if (file.size > limits[kind] * 1024 * 1024) throw new Error(`${kind} file exceeds ${limits[kind]} MiB limit.`);
     const response = await fetch(`/api/media/${kind}`, {
-      method: "POST", headers: { "Content-Type": file.type || `${kind}/unknown` }, body: file,
+      method: "POST", headers: { "Content-Type": mimeType }, body: file,
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.detail || "Media upload failed. Reattach the file.");

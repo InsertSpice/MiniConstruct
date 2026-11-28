@@ -485,3 +485,37 @@ def test_benchmark_media_export_is_separate_from_json(tmp_path):
         manifest = json.loads(bundle.read("manual-render-manifest.json"))
         assert bundle.read("prompt.txt") == b"[keyframe completion]"
         assert bundle.read(manifest["references"][0]["path"]) == b"endpoint"
+
+
+async def test_aud006_format_audit_uses_materialized_handoff_and_identity_numbering(env, monkeypatch, image_asset_factory):
+    from fastapi.testclient import TestClient
+    from miniconstruct.app import app
+    from miniconstruct.h3.validator import validate_workspace_prompt
+    from miniconstruct.models.workspace import SubjectRecord
+
+    store, _, project, *_ = env
+    monkeypatch.setenv("MINICONSTRUCT_PROJECTS_ROOT", str(store.root))
+    assets = [*project.workspace.assets, image_asset_factory("identity", order=8)]
+    store.sync_reference_assets(project.project_id, project.active_generation_id,
+        [asset.model_dump(mode="json", by_alias=True) for asset in assets],
+        [SubjectRecord(id="subject-1", number=1)], store.load_project(project.project_id).project_fingerprint)
+    saved = store.read_generation(project.project_id, project.active_generation_id)
+    raw = GenerationRequest(filesystemProjectId=project.project_id, generationId=project.active_generation_id,
+        workspace=saved.workspace, llm={"baseUrl": "http://never.test", "model": "offline"})
+    projected = resolve_narrative_request(raw, store).prompt_workspace
+    assert [(a.role, label) for a, label in numbered_assets(projected)] == [
+        ("environment", "Picture 1"), ("subject_identity", "Picture 2"), ("first_frame_anchor", "Picture 3")]
+    body = {"filesystemProjectId": project.project_id, "generationId": project.active_generation_id,
+            "mode": "Ref2VA", "durationSeconds": 8,
+            "assets": [asset.model_dump(mode="json", by_alias=True) for asset in saved.workspace.assets],
+            "subjects": [{"id": "subject-1", "number": 1}]}
+    prompt = valid_ref_prompt().replace("<Picture 1>", "<Picture 2>").replace(
+        "[reference generation]", "[reference generation + keyframe completion]").replace(
+        "The target uses live action.", "The target uses live action and begins from <Picture 3>.")
+    with TestClient(app) as client:
+        for candidate in (prompt, prompt.replace("in <Picture 2>", "in <Picture 3>")):
+            expected = validate_workspace_prompt(candidate, projected).model_dump()
+            response = client.post("/api/validate", json={**body, "prompt": candidate})
+            assert response.status_code == 200, response.text
+            assert response.json() == expected
+            assert expected["valid"] is (candidate == prompt)

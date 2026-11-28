@@ -276,7 +276,7 @@ def test_concrete_picture_roles_remain_eligible_for_standalone_tracking(workspac
 def test_retention_shot_membership_means_visible_subject_presence(workspace_factory, image_asset_factory):
     text = assemble_prompt(workspace_factory(mode="Ref2VA", assets=[image_asset_factory()]), True).inspector_text
     assert "retention_analysis lists only shots where the Subject is visibly in-frame" in text
-    assert "off-screen mentions do not count" in text
+    assert "Leave off-screen speech and mentions out of the appears-in list" in text
 
 
 def test_common_sheet_and_facial_semantics_are_emitted_once(workspace_factory, image_asset_factory):
@@ -321,7 +321,8 @@ def test_all_identity_focuses_keep_requested_expression_as_target_performance(wo
 def test_retention_membership_is_planned_before_emission_and_preserved_in_detail(workspace_factory, image_asset_factory):
     text = assemble_prompt(workspace_factory(mode="Ref2VA", assets=[image_asset_factory()]), True).inspector_text
     assert "retention_analysis lists only shots where the Subject is visibly in-frame" in text
-    assert "Use canonical <Subject N> labels for visibly present referenced Subjects in each shot" in text
+    assert "use the shot descriptions to check retention_analysis" in text
+    assert "Every listed shot must explicitly use its established <Subject N> label" in text
 
 
 def test_multiple_identity_pictures_compile_as_one_subject_and_comparison_is_not_composition(workspace_factory, image_asset_factory):

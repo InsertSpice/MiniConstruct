@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+from itertools import count
 from uuid import uuid4
 
 import httpx
@@ -12,7 +13,9 @@ from miniconstruct.app import app
 from miniconstruct.execution import ExecutionStore, ConnectionWrite
 from miniconstruct.models.takes import RenderSubmission, TakePromptSnapshot, RendererJobState, RendererOutput
 from miniconstruct.native_continuation_models import ContinuationDecision
-from miniconstruct.project_store import ProjectStore, ProjectStoreError
+from miniconstruct.project_store import (
+    ProjectStore, ProjectStoreError, RenderSubmissionNotFoundError, StaleProjectSnapshotError,
+)
 from miniconstruct import render_reconciliation as rr, take_store
 from test_takes import select_prompt
 from test_native_continuation import env as native_env, choose, send, confirm
@@ -81,6 +84,39 @@ def transport(env, payload, calls, content=b"exact video bytes"):
         assert request.method == "GET"
         return httpx.Response(200, json=payload)
     return handle
+
+
+@pytest.fixture
+def observation_times(monkeypatch):
+    ticks = count()
+    observations = []
+
+    def timestamp():
+        value = f"2026-10-17T01:00:00.{next(ticks):06d}+00:00"
+        observations.append(value)
+        return value
+
+    monkeypatch.setattr(rr, "timestamp", timestamp)
+    return observations
+
+
+@pytest.fixture
+def publications(monkeypatch):
+    """Count actual atomic publications after setup, including independent sidecar writes."""
+    def track(store):
+        writes = []
+        original = store._atomic_write
+        ticks = count()
+        monkeypatch.setattr(store, "_now", lambda: f"2026-10-17T02:00:00.{next(ticks):06d}+00:00")
+
+        def write(path, content):
+            original(path, content)
+            writes.append((path.name, len(content)))
+
+        monkeypatch.setattr(store, "_atomic_write", write)
+        return writes
+
+    return track
 
 
 async def test_exact_lifecycle_auto_import_provenance_idempotency_and_reopen(env):
@@ -286,7 +322,8 @@ async def test_download_limits_and_cleanup(env, monkeypatch, failure):
     assert not list(store.root.glob("**/outputs/media/*"))
 
 
-async def test_concurrent_imports_atomic_receipt_and_stale_poll(env):
+async def test_concurrent_imports_atomic_receipt_and_stale_poll(env, observation_times, publications):
+    writes = publications(env[0])
     barrier = asyncio.Event()
     arrivals = 0
     class Bytes(httpx.AsyncByteStream):
@@ -304,6 +341,8 @@ async def test_concurrent_imports_atomic_receipt_and_stale_poll(env):
     store.update_render_job(p.project_id, p.active_generation_id, submission.id, RendererJobState(status="running"))
     state = store.generation_outputs(p.project_id, p.active_generation_id)
     assert len(state["takes"]) == 1
+    assert [name for name, _ in writes] == ["project.json", "project.json"]  # completion, import
+    assert state["renderSubmissions"][0]["job"]["lastCheckedAt"] == observation_times[0]
     assert state["renderSubmissions"][0]["job"]["status"] == "completed"
     assert state["renderSubmissions"][0]["job"]["outputs"][0]["importedTakeId"] == state["takes"][0]["id"]
 
@@ -362,10 +401,17 @@ def test_new_render_submission_constructor_starts_queued_and_legacy_json_is_unkn
     assert RenderSubmission.model_validate(raw).job.status == "unknown"
 
 
-async def test_delayed_completed_outputs_are_discovered_once_without_reopening_job(env):
+async def test_delayed_completed_outputs_are_discovered_once_without_reopening_job(
+        env, observation_times, publications):
+    writes = publications(env[0])
     first = await reconcile(env, transport(env, completed(env, {}), []))
     assert first["renderSubmissions"][0]["reconciliationRequired"] is True
     assert first["continuationChanged"] is True
+    before = env[0].project_revision(env[2].project_id)
+    unchanged = await reconcile(env, transport(env, completed(env, {}), []))
+    assert unchanged["continuationChanged"] is False
+    assert env[0].project_revision(env[2].project_id) == before
+    assert [name for name, _ in writes] == ["project.json"]
     calls = []
     recovered = await reconcile(env, transport(env, completed(env), calls))
     assert len(recovered["takes"]) == 1
@@ -375,6 +421,8 @@ async def test_delayed_completed_outputs_are_discovered_once_without_reopening_j
     stable = await reconcile(env, lambda _: pytest.fail("Finalized output must not refetch"))
     assert stable["continuationChanged"] is False
     assert stable["selectedTakeId"] is None
+    assert stable["renderSubmissions"][0]["job"]["lastCheckedAt"] == observation_times[2]
+    assert [name for name, _ in writes] == ["project.json"] * 3  # completion, descriptors, import
 
 
 @pytest.mark.parametrize("status", ["pending", "in_progress", "failed", "cancelled", "unknown"])
@@ -386,11 +434,116 @@ async def test_delayed_output_lookup_never_downgrades_completed_job(env, status)
     assert result["takes"] == []
 
 
-async def test_unchanged_status_check_does_not_invalidate_continuation(env):
-    first = await reconcile(env, transport(env, completed(env, status="pending"), []))
-    second = await reconcile(env, transport(env, completed(env, status="pending"), []))
-    assert first["renderSubmissions"][0]["job"]["lastCheckedAt"]
-    assert second["continuationChanged"] is False
+@pytest.mark.parametrize(("remote_status", "canonical_status"), [("pending", "queued"), ("in_progress", "running")])
+async def test_unchanged_exact_checks_do_not_publish_project(env, remote_status, canonical_status,
+                                                            observation_times, publications):
+    store, _, p, submission = env
+    args = p.project_id, p.active_generation_id, submission.id
+    # Representative manifest: three Generations, each with a recorded submission.
+    for _ in range(2):
+        other = store.create_generation(p.project_id)
+        store.record_render_submission(p.project_id, other.active_generation_id,
+            submission.model_copy(update={"id": uuid4(), "comfy_prompt_id": uuid4()}))
+    baseline_time = "2026-10-17T00:00:00.000000+00:00"
+    if canonical_status == "queued":
+        store.update_render_job(*args, RendererJobState(status="unknown"))
+    store.update_render_job(*args, RendererJobState(status=canonical_status, lastCheckedAt=baseline_time))
+    path = next(store.root.glob("*/project.json"))
+    before = path.read_bytes()
+    revision = store.project_revision(p.project_id)
+    writes = publications(store)
+    calls = []
+    handle = transport(env, completed(env, status=remote_status), calls)
+    results = [await reconcile(env, handle) for _ in range(3)]
+
+    assert len(calls) == len(set(observation_times)) == 3
+    assert all(result["reconciliationError"] is None and not result["continuationChanged"] for result in results)
+    assert all(result["renderSubmissions"][0]["job"]["status"] == canonical_status for result in results)
+    assert not writes, (f"{len(calls)} observations; baseline manifest {len(before)} bytes; "
+                        f"{len(writes)} writes / {sum(size for _, size in writes)} bytes: {writes}")
+    assert path.read_bytes() == before
+    assert store.project_revision(p.project_id) == revision
+    assert all({key: result[key] for key in revision} == revision for result in results)
+    assert all(result["renderSubmissions"][0]["job"]["lastCheckedAt"] == baseline_time for result in results)
+
+
+async def test_semantic_transitions_publish_observation_time_and_canonical_revision(
+        env, observation_times, publications):
+    store, _, p, _ = env
+    writes = publications(store)
+    revision = store.project_revision(p.project_id)
+    calls = []
+    for index, (status, upstream, fields, job_fields) in enumerate([
+        ("running", "in_progress", {"execution_start_time": 100}, {"startedAt": 100}),
+        ("running", "in_progress", {"execution_start_time": 200}, {"startedAt": 200}),
+        ("completed", "completed", {"execution_end_time": 300}, {"completedAt": 300}),
+    ], 1):
+        result = await reconcile(env, transport(env, completed(env, {}, status=upstream, **fields), calls))
+        job = result["renderSubmissions"][0]["job"]
+        assert job["status"] == status and job["lastCheckedAt"] == observation_times[-1]
+        assert all(job[key] == value for key, value in job_fields.items())
+        assert result["continuationChanged"] is True
+        assert result["reconciliationError"] is None
+        assert len(writes) == index and writes[-1][0] == "project.json"
+        current = store.project_revision(p.project_id)
+        assert {key: result[key] for key in current} == current
+        assert current["projectUpdatedAt"] != revision["projectUpdatedAt"]
+        assert current["projectFingerprint"] != revision["projectFingerprint"]
+        assert current["projectEditFingerprint"] == revision["projectEditFingerprint"]
+        revision = current
+    assert len(calls) == len(observation_times) == len(writes) == 3
+
+
+async def test_repeated_safe_errors_publish_only_changed_diagnostics(env, observation_times, publications):
+    store, _, p, _ = env
+    writes = publications(store)
+    calls = []
+
+    def fail(request):
+        calls.append(request.url.path)
+        return httpx.Response(http_status, text="private upstream body")
+
+    last_revision = store.project_revision(p.project_id)
+    for http_status, changed in [(503, True), (503, False), (500, True), (500, False)]:
+        result = await reconcile(env, fail)
+        job = result["renderSubmissions"][0]["job"]
+        assert job["status"] == "unknown"
+        assert result["reconciliationError"] == job["message"]
+        assert job["message"] == f"ComfyUI exact job lookup unavailable (HTTP {http_status})."
+        assert result["continuationChanged"] is changed
+        assert job["lastCheckedAt"] == observation_times[-(1 if changed else 2)]
+        revision = store.project_revision(p.project_id)
+        assert {key: result[key] for key in revision} == revision
+        assert (last_revision != revision) is changed
+        last_revision = revision
+    assert len(calls) == len(set(observation_times)) == 4
+    assert [name for name, _ in writes] == ["project.json"] * 2
+
+
+@pytest.mark.parametrize("intervening_change", ["none", "renderer", "project"])
+async def test_guarded_save_after_unchanged_polls(env, observation_times, publications, intervening_change):
+    store, _, p, _ = env
+    revision = store.project_revision(p.project_id)
+    fingerprint = revision["projectFingerprint"]
+    writes = publications(store)
+    for _ in range(2):
+        await reconcile(env, transport(env, completed(env, status="pending"), []))
+    assert len(set(observation_times)) == 2 and not writes
+    assert store.project_revision(p.project_id) == revision
+    workspace = p.workspace.model_copy(update={"project_name": "Ordinary guarded Save"})
+    if intervening_change == "none":
+        saved = store.save_project(p.project_id, workspace, expected_project_fingerprint=fingerprint)
+        assert saved.workspace.project_name == workspace.project_name
+        assert [name for name, _ in writes] == ["project.json"]
+    else:
+        if intervening_change == "renderer":
+            await reconcile(env, transport(env, completed(env, status="in_progress"), []))
+        else:
+            store.save_project(p.project_id, p.workspace.model_copy(update={"project_name": "Other edit"}),
+                               expected_project_fingerprint=fingerprint)
+        with pytest.raises(StaleProjectSnapshotError):
+            store.save_project(p.project_id, workspace, expected_project_fingerprint=fingerprint)
+        assert [name for name, _ in writes] == ["project.json"]
 
 
 def test_active_only_outputs_need_no_native_sidecar_read(env, monkeypatch):
@@ -420,20 +573,42 @@ def test_fifty_finalized_records_and_recovery_hints_are_authoritative_read_only(
         assert store.generation_outputs(p.project_id, p.active_generation_id)["renderSubmissions"][0]["reconciliationRequired"] is required
 
 
-async def test_restart_recovers_terminal_native_sidecar_without_accepting_or_provider_reads(native_env):
+@pytest.mark.parametrize(("renderer_status", "native_status"), [("failed", "unavailable"), ("completed", "available")])
+async def test_restart_repairs_terminal_native_sidecar_without_manifest_publication(
+        native_env, renderer_status, native_status, observation_times, publications):
     store, config, _, _, project = native_env
     choose(store, project)
     receipt, _ = send(native_env)
     store.update_render_job(project.project_id, project.active_generation_id, receipt.render_submission_id,
-        RendererJobState(status="failed"))
+        RendererJobState(status=renderer_status))
     store = ProjectStore()  # New application instance, terminal Project + pending sidecar.
     assert store.generation_outputs(project.project_id, project.active_generation_id)["renderSubmissions"][0]["reconciliationRequired"]
-    result = await rr.reconcile_submission(project.project_id, project.active_generation_id, receipt.render_submission_id,
-        store=store, config=config, transport=httpx.MockTransport(lambda _: pytest.fail("No provider read for terminal repair")))
+    revision = store.project_revision(project.project_id)
+    writes = publications(store)
+    calls = []
+
+    submission = store.render_submission(project.project_id, project.active_generation_id, receipt.render_submission_id)
+
+    async def recover():
+        def handle(request):
+            assert renderer_status == "completed"  # failed terminal repair needs no network
+            assert "/api/jobs/" in request.url.path
+            calls.append(request.url.path)
+            return httpx.Response(200, json={"id": str(submission.comfy_prompt_id), "status": "completed"})
+
+        return await rr.reconcile_submission(project.project_id, project.active_generation_id,
+            receipt.render_submission_id, store=store, config=config, transport=httpx.MockTransport(handle))
+
+    result = await recover()
     assert result["continuationChanged"] is True
-    assert result["renderSubmissions"][0]["reconciliationRequired"] is False
+    assert result["reconciliationError"] is None
+    assert result["renderSubmissions"][0]["job"]["lastCheckedAt"] is None
+    assert (await recover())["continuationChanged"] is False
+    assert len(calls) == len(observation_times) == (2 if renderer_status == "completed" else 0)
+    assert store.project_revision(project.project_id) == revision
+    assert [name for name, _ in writes] == ["execution-state.json"]
     status = store.continuation_status(project.project_id, project.active_generation_id)
-    assert status["executions"][0].status == "unavailable"
+    assert status["executions"][0].status == native_status
     assert status["acceptedId"] is None
 
 
@@ -632,6 +807,68 @@ async def test_legacy_exact_queue_identity_recovers_running_and_queued_status(en
     result = await reconcile(env, handle)
     assert result["renderSubmissions"][0]["job"]["status"] == ("running" if running else "queued")
     assert result["takes"] == [] and result["reconciliationError"] is None
+
+
+@pytest.mark.parametrize(("older_status", "newer_status", "final_status", "write_count", "committed_tick"), [
+    ("pending", "in_progress", "running", 1, 0),
+    ("in_progress", "completed", "completed", 1, 0),
+    ("in_progress", "pending", "running", 1, 1),
+    ("pending", "pending", "queued", 0, None),
+    ("in_progress", "in_progress", "running", 1, 0),
+    ("in_progress", "clear", None, 1, None),
+])
+async def test_overlapping_exact_polls_follow_canonical_authority(
+        env, observation_times, publications, older_status, newer_status, final_status, write_count, committed_tick):
+    store, _, p, submission = env
+    revision = store.project_revision(p.project_id)
+    writes = publications(store)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def older(request):
+        assert request.url.path == f"/comfy/api/jobs/{submission.comfy_prompt_id}"
+        entered.set()
+        await release.wait()
+        return httpx.Response(200, json=completed(env, {}, status=older_status))
+
+    pending = asyncio.create_task(reconcile(env, older))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        if newer_status == "clear":
+            store.clear_generated_state(p.project_id, revision["projectFingerprint"])
+        else:
+            result = await reconcile(env, transport(env, completed(env, {}, status=newer_status), []))
+            assert result["continuationChanged"] is (newer_status != "pending")
+            if newer_status == "pending":
+                # A newer timestamp-only observation does not acquire durable authority.
+                assert store.project_revision(p.project_id) == revision and not writes
+    finally:
+        release.set()
+        outcome, = await asyncio.wait_for(asyncio.gather(pending, return_exceptions=True), 5)
+
+    if newer_status == "clear":
+        assert [name for name, _ in writes] == ["execution-state.json", "project.json"]
+        assert isinstance(outcome, RenderSubmissionNotFoundError)
+        assert store.generation_outputs(p.project_id, p.active_generation_id)["renderSubmissions"] == []
+        return
+    assert [name for name, _ in writes] == ["project.json"] * write_count
+    if isinstance(outcome, BaseException):
+        raise outcome
+    assert len(set(observation_times)) == 2
+    canonical = store.render_submission(p.project_id, p.active_generation_id, submission.id).job
+    assert canonical.status == final_status
+    assert canonical.last_checked_at == (observation_times[committed_tick] if committed_tick is not None else None)
+    assert outcome["renderSubmissions"][0]["job"] == canonical.model_dump(mode="json", by_alias=True)
+    assert outcome["reconciliationError"] is None
+
+
+def test_expected_job_guard_still_uses_full_canonical_equality(env, publications):
+    store, _, p, submission = env
+    args = p.project_id, p.active_generation_id, submission.id
+    writes = publications(store)
+    wrong_snapshot = submission.job.model_copy(update={"last_checked_at": "2026-10-17T00:00:00Z"})
+    result = store.update_render_job(*args, RendererJobState(status="running"), expected_job=wrong_snapshot)
+    assert result.job == store.render_submission(*args).job == submission.job
+    assert not writes
 
 
 async def test_late_nonterminal_http_response_cannot_regress_a_newer_exact_status(env):

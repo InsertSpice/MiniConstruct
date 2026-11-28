@@ -157,6 +157,19 @@ async def test_stream_excludes_reasoning_splices_and_validates_candidate(workspa
 
 
 @pytest.mark.asyncio
+async def test_revision_detects_a_new_out_of_bounds_cut(workspace_factory):
+    original = PROMPT.replace("[Shot 2] The", "[Shot 2] At 00:12.625, the")
+    request = revision_request(workspace_factory(durationSeconds=14), full_prompt=original, selected="00:12.625")
+    fake = ScriptedClient(None, [LLMStreamEvent("content", "00:14.500")])
+    events = [decode_event(raw) async for raw in stream_revision_events(request, lambda _: fake)]
+    complete = next(data for event, data in events if event == "complete")
+    assert complete["originalValidation"]["valid"]
+    assert not complete["validation"]["valid"]
+    assert any(finding["code"] == "shot_outside_duration" and "14-second duration" in finding["message"]
+               for finding in complete["validation"]["findings"])
+
+
+@pytest.mark.asyncio
 async def test_three_shot_candidate_can_diverge_from_four_shot_workspace(workspace_factory):
     original = (
         "integrated_multimodal_description:\n"

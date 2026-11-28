@@ -59,6 +59,10 @@ class RendererJobState(StrictModel):
     failed_node_id: str | None = Field(default=None, alias="failedNodeId", max_length=80)
     outputs: list[RendererOutput] = Field(default_factory=list, max_length=128)
 
+    def semantically_equals(self, other: "RendererJobState") -> bool:
+        """Compare durable job truth, excluding the time it was observed."""
+        return self.model_dump(exclude={"last_checked_at"}) == other.model_dump(exclude={"last_checked_at"})
+
 
 class RenderSubmission(StrictModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True, frozen=True)

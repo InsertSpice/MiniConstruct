@@ -702,14 +702,19 @@ def test_rejected_send_creates_no_submission(env):
 
 
 def test_accepted_send_with_local_write_failure_reports_acceptance(env, monkeypatch):
-    store = env[0]
+    store, _, _, _, project, _ = env
     def fail(*args, **kwargs): raise OSError("disk full")
-    monkeypatch.setattr(store, "record_render_submission", fail)
+    monkeypatch.setattr(store, "_commit_sequence", fail)
     calls = []
     result = run(env, calls)
-    assert result.submitted and result.prompt_id
-    assert result.render_submission_id is None and "accepted" in result.provenance_warning
-    assert len(calls) == 1
+    assert [call.url.path.rsplit("/", 1)[-1] for call in calls] == ["prompt"]
+    assert result.submitted and str(result.prompt_id) == json.loads(calls[0].content)["prompt_id"]
+    assert result.queue_number == 7
+    assert result.render_submission_id is None and result.continuation_execution_id is None
+    assert result.project_fingerprint is result.project_edit_fingerprint is result.project_updated_at is None
+    assert "ComfyUI accepted" in result.provenance_warning
+    assert "RenderSubmission could not be confirmed" in result.provenance_warning and "disk full" not in result.provenance_warning
+    assert store.generation_outputs(project.project_id, project.active_generation_id)["renderSubmissions"] == []
 
 
 async def test_selection_changed_during_mock_send_cannot_rewrite_submission(env):

@@ -39,11 +39,15 @@ function fixture() {
   vm.runInContext(between('function stopGeneration()', 'function updateStreamedOutput'), context);
   vm.runInContext(between('async function generate(', 'function renderWarnings('), context);
   const originalSource = source; source = source.slice(source.indexOf('  referenceAuthority = createReferenceAuthority'));
-  const callback = between('    onMutation: async (response, context) => {', '\n  });\n  renderedTakes').trim().replace(/^onMutation: /, '').replace(/,$/, '');
+  const callback = between('    onMutation: async (response, context, ownsReceipt) => {', '\n  });\n  renderedTakes').trim().replace(/^onMutation: /, '').replace(/,$/, '');
   source = originalSource;
   context.mutate = vm.runInContext(`(${callback})`, context);
   return { state, context, gate, async start() { const p = context.generate(); for (let i=0; i<10 && !context.stream; i++) await Promise.resolve(); assert.ok(context.stream); return { done: p }; },
-    change: () => context.mutate({ changed: true }, { projectId: "p", navigationTicket: { id: epoch } }),
+    change: () => {
+      const ticket = { id: epoch };
+      return context.mutate({ changed: true }, { projectId: "p", navigationTicket: ticket },
+        () => context.navigationAuthority.current(ticket) && state.currentProjectId === "p");
+    },
     event: (event, data) => context.stream.onEvent({ event, data }),
     navigate: () => { context.invalidateProviderContext(); state.currentProjectId = "other"; },
   };

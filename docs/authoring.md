@@ -35,6 +35,14 @@ See [dialogue language](story-planner.md#sequence-dialogue-language).
 
 Generate, edit or Revise Selection, then Validate. Repair Format attempts conservative
 corrections and may ask the model to repair remaining structure. It is optional.
+Revision and Repair inspect current Spoken Output, without automatically translating
+or changing authored dialogue. When a translation is missing or stale, validation
+warns and checks structure, language-tag metadata and references without comparing
+exact translated words. Repair still protects existing spoken payloads in their
+original order and count, and permits clear syntax or language-tag corrections
+without rewriting speech. If malformed dialogue boundaries or altered words make
+a correction unsafe, Repair leaves the original prompt unchanged for manual review.
+Revision continues to present candidates for explicit Apply.
 Show LLM Instructions displays the assembled text without keys or binary images.
 Stop cancels the request, although a model server may take time to stop computation.
 
@@ -54,6 +62,13 @@ Full copy Save As retains history. Fresh working copy keeps authoring and refere
 while starting new execution history. Clear generated state requires confirmation
 and affects MiniConstruct-owned files, not external ComfyUI outputs. See
 [copying and clearing](execution-orchestration.md#fresh-working-copy-and-clear-generated-state).
+
+Each picker or drop operation keeps its original Generation and destination.
+Switching Generations stops the remaining files. Earlier successful attachments
+stay where they were added. A Subject-specific action follows the Subject's
+identity if the group order changes. Supported Video and Audio filename extensions
+supply the upload and saved MIME when the browser reports an empty or generic type.
+A specific browser MIME still determines the file's kind.
 
 Saved Project reference changes save separately from unrelated authoring edits.
 Replace Picture preserves role, Subject bindings, and Notes. Reference changes

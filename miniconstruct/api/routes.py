@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from copy import deepcopy
 from uuid import UUID
 import asyncio
@@ -12,17 +13,24 @@ from collections.abc import AsyncIterator, Callable
 from fastapi import APIRouter, HTTPException, Response, Request, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.concurrency import run_in_threadpool
 from miniconstruct.models.workspace import SubjectRecord
 from miniconstruct.api.request_lifetime import run_until_disconnect
 
 from miniconstruct.h3.builder import assemble_prompt, build_h3_input_map, build_reference_manifest
-from miniconstruct.generation import resolve_narrative_request_async, generate_workspace_prompts, resolved_generation_seeds
+from miniconstruct.generation import (
+    generate_workspace_prompts, resolve_narrative_request_async, resolved_generation_seeds,
+    revalidate_native_authoring_async,
+)
 from miniconstruct.continuation_drafting import (
     DraftContinuationRequest, ContinuationAuthority, draft_continuation, validate_continuation_authority,
 )
-from miniconstruct.h3.repair import assemble_repair_prompt, repair_identity_provenance
+from miniconstruct.h3.repair import (
+    assemble_repair_prompt, repair_final_shot_end, repair_identity_provenance,
+    repair_preservation_error, repair_spoken_payload_error, repair_retention_visibility,
+)
 from miniconstruct.h3.revision import assemble_revision_prompt, splice_revision, validate_replacement
-from miniconstruct.h3.validator import canonicalize_bare_reference_labels, normalize_comparison_scale_references, validate_prompt, validate_workspace_prompt
+from miniconstruct.h3.validator import canonicalize_bare_reference_labels, normalize_comparison_scale_references, validate_workspace_prompt, validate_inspection_prompt
 from miniconstruct.llm.client import LLMBackendError, LLMStreamEvent, OpenAICompatibleClient
 from miniconstruct.llm.compatibility import build_generation_payload
 from miniconstruct.llm.compatibility import prepare_messages
@@ -46,6 +54,7 @@ from miniconstruct.project_store import (
     ProjectNotFoundError,
     ProjectStore,
     ProjectStoreError,
+    ReferenceRecoveryError,
     StaleProjectSnapshotError,
     UnsupportedProjectSchemaError,
 )
@@ -53,7 +62,6 @@ from miniconstruct.models.api import (
     AssistedGenerationPlan,
     DiscoveredModel,
     EndpointDiscoveryRequest,
-    GeneratedVariation,
     DialogueResolutionRequest, DialogueResolutionResponse,
     GenerationRequest,
     GenerationResponse,
@@ -71,12 +79,13 @@ from miniconstruct.models.api import (
     ProjectSaveAsRequest,
     ReferenceManifestRequest,
     RepairRequest,
+    RepairResult,
     RevisionRequest,
     SequenceSubjectDeleteRequest, SequenceSubjectNameRequest,
     ValidationRequest,
 )
 from miniconstruct.models.workspace import Workspace, DialogueLanguage
-from miniconstruct.dialogue_language import resolve_dialogue, workspace_for_h3, resolution_is_current
+from miniconstruct.dialogue_language import resolve_dialogue, workspace_for_h3, inspection_spoken_output
 
 
 router = APIRouter(prefix="/api")
@@ -92,20 +101,23 @@ async def foreground_renders(project_id: UUID, generationId: UUID | None = None,
         if refresh:
             from miniconstruct.render_reconciliation import discover_foreground
             return await discover_foreground(str(project_id), generationId, submissionId, cursor=cursor)
-        return ProjectStore().foreground_renders(str(project_id), generationId, submissionId)
+        return await run_in_threadpool(
+            lambda: ProjectStore().foreground_renders(str(project_id), generationId, submissionId),
+        )
     except ProjectStoreError as exc:
         raise _filesystem_project_error(exc) from exc
 
 
 def _http_error(exc: LLMBackendError) -> HTTPException:
-    if exc.raw_response is not None:
-        detail = {"message": str(exc), "category": exc.category}
+    # Only locally validated Story output can opt into the raw-output policy.
+    if exc.category in {"story_json", "story_schema"} and exc.raw_response is not None:
+        detail = {"message": exc.safe_message, "category": exc.category}
         if exc.raw_response_visible:
             detail["rawResponse"] = exc.raw_response
         else:
             detail["rawResponseWithheld"] = True
         return HTTPException(status_code=exc.status_code, detail=detail)
-    return HTTPException(status_code=exc.status_code, detail=str(exc))
+    return HTTPException(status_code=exc.status_code, detail=exc.safe_message)
 
 
 def _resolved_generation_seeds(request: GenerationRequest) -> list[int | None]:
@@ -135,7 +147,7 @@ async def upload_reference_media(kind: str, request: Request):
 
 @router.get("/health")
 async def health() -> dict[str, str]:
-    return {"status": "ok", "application": "MiniConstruct", "version": "0.5.1"}
+    return {"status": "ok", "application": "MiniConstruct", "version": "0.6.0"}
 
 
 def _filesystem_project_response(project) -> FilesystemProjectResponse:
@@ -181,6 +193,8 @@ def _planning_kwargs(planning) -> dict:
 
 
 def _filesystem_project_error(exc: ProjectStoreError) -> HTTPException:
+    if isinstance(exc, ReferenceRecoveryError):
+        return HTTPException(status_code=500, detail=str(exc))
     if isinstance(exc, StaleProjectSnapshotError):
         detail = ({"category": exc.category, "message": str(exc)} if exc.category else str(exc))
         return HTTPException(status_code=409, detail=detail)
@@ -193,8 +207,10 @@ def _filesystem_project_error(exc: ProjectStoreError) -> HTTPException:
     return HTTPException(status_code=400, detail=str(exc))
 
 
+# Synchronous store handlers run on FastAPI workers. Keep a whole transaction
+# (including authority checks and any recovery) on the thread that owns its lock.
 @router.get("/projects", response_model=FilesystemProjectListResponse)
-async def list_filesystem_projects() -> FilesystemProjectListResponse:
+def list_filesystem_projects() -> FilesystemProjectListResponse:
     try:
         projects = ProjectStore().list_projects()
     except ProjectStoreError as exc:
@@ -211,7 +227,7 @@ async def list_filesystem_projects() -> FilesystemProjectListResponse:
 
 
 @router.post("/projects", response_model=FilesystemProjectResponse, status_code=201)
-async def create_filesystem_project(request: FilesystemProjectWriteRequest) -> FilesystemProjectResponse:
+def create_filesystem_project(request: FilesystemProjectWriteRequest) -> FilesystemProjectResponse:
     try:
         return _filesystem_project_response(
             ProjectStore().create_project(
@@ -237,7 +253,7 @@ async def create_filesystem_project(request: FilesystemProjectWriteRequest) -> F
 
 
 @router.get("/projects/{project_id}", response_model=FilesystemProjectResponse)
-async def load_filesystem_project(project_id: str) -> FilesystemProjectResponse:
+def load_filesystem_project(project_id: str) -> FilesystemProjectResponse:
     try:
         return _filesystem_project_response(ProjectStore().load_project(project_id))
     except ProjectStoreError as exc:
@@ -245,7 +261,7 @@ async def load_filesystem_project(project_id: str) -> FilesystemProjectResponse:
 
 
 @router.delete("/projects/{project_id}", status_code=204)
-async def delete_filesystem_project(project_id: str) -> Response:
+def delete_filesystem_project(project_id: str) -> Response:
     try:
         ProjectStore().delete_project(project_id)
     except ProjectStoreError as exc:
@@ -254,7 +270,7 @@ async def delete_filesystem_project(project_id: str) -> Response:
 
 
 @router.put("/projects/{project_id}", response_model=FilesystemProjectResponse)
-async def save_filesystem_project(project_id: str, request: FilesystemProjectWriteRequest) -> FilesystemProjectResponse:
+def save_filesystem_project(project_id: str, request: FilesystemProjectWriteRequest) -> FilesystemProjectResponse:
     if request.story_memory is not None and (request.story_memory_generation_id is None or request.expected_project_fingerprint is None):
         raise HTTPException(400, "Story Memory Save requires the selected Generation ID and loaded Project fingerprint")
     try:
@@ -289,7 +305,7 @@ class ReferenceAssetsWrite(BaseModel):
 
 
 @router.put("/projects/{project_id}/generations/{generation_id}/reference-assets")
-async def sync_reference_assets(project_id: UUID, generation_id: UUID, request: ReferenceAssetsWrite):
+def sync_reference_assets(project_id: UUID, generation_id: UUID, request: ReferenceAssetsWrite):
     try:
         return ProjectStore().sync_reference_assets(str(project_id), str(generation_id), request.assets,
                                                     request.subjects, request.expected_project_fingerprint,
@@ -301,7 +317,7 @@ async def sync_reference_assets(project_id: UUID, generation_id: UUID, request: 
 
 
 @router.post("/projects/{project_id}/generations", response_model=FilesystemProjectResponse)
-async def create_generation(project_id: str, request: GenerationCreateRequest) -> FilesystemProjectResponse:
+def create_generation(project_id: str, request: GenerationCreateRequest) -> FilesystemProjectResponse:
     try:
         project = ProjectStore().create_generation(
             project_id, insert_index=request.insert_index, workspace=request.workspace,
@@ -323,7 +339,7 @@ async def continuation_draft(project_id: UUID, generation_id: UUID, request: Dra
 
 
 @router.post("/projects/{project_id}/generations/{generation_id}/draft-continuation/validate")
-async def continuation_draft_validate(project_id: UUID, generation_id: UUID, request: ContinuationAuthority):
+def continuation_draft_validate(project_id: UUID, generation_id: UUID, request: ContinuationAuthority):
     try:
         validate_continuation_authority(ProjectStore(), str(project_id), str(generation_id), request)
         return {"valid": True}
@@ -339,7 +355,7 @@ class ContinueSelectedTakeRequest(BaseModel):
 
 
 @router.post("/projects/{project_id}/generations/{generation_id}/continue-selected-take", response_model=FilesystemProjectResponse)
-async def continue_selected_take(project_id: UUID, generation_id: UUID, request: ContinueSelectedTakeRequest):
+def continue_selected_take(project_id: UUID, generation_id: UUID, request: ContinueSelectedTakeRequest):
     try:
         project = ProjectStore().continue_selected_take(str(project_id), str(generation_id),
             expected_project_fingerprint=request.expected_project_fingerprint,
@@ -350,7 +366,7 @@ async def continue_selected_take(project_id: UUID, generation_id: UUID, request:
 
 
 @router.post("/projects/{project_id}/generations/{generation_id}/duplicate", response_model=FilesystemProjectResponse)
-async def duplicate_generation(project_id: str, generation_id: str) -> FilesystemProjectResponse:
+def duplicate_generation(project_id: str, generation_id: str) -> FilesystemProjectResponse:
     try:
         return _filesystem_project_response(ProjectStore().duplicate_generation(project_id, generation_id))
     except ProjectStoreError as exc:
@@ -358,8 +374,8 @@ async def duplicate_generation(project_id: str, generation_id: str) -> Filesyste
 
 
 @router.put("/projects/{project_id}/active-generation/{generation_id}", response_model=FilesystemProjectResponse)
-async def activate_generation(project_id: str, generation_id: str,
-                              request: GenerationActivationRequest | None = None) -> FilesystemProjectResponse:
+def activate_generation(project_id: str, generation_id: str,
+                        request: GenerationActivationRequest | None = None) -> FilesystemProjectResponse:
     try:
         return _filesystem_project_response(ProjectStore().activate_generation(
             project_id, generation_id,
@@ -370,7 +386,7 @@ async def activate_generation(project_id: str, generation_id: str,
 
 
 @router.put("/projects/{project_id}/generation-order", response_model=FilesystemProjectResponse)
-async def reorder_generations(project_id: str, request: GenerationOrderRequest) -> FilesystemProjectResponse:
+def reorder_generations(project_id: str, request: GenerationOrderRequest) -> FilesystemProjectResponse:
     try:
         return _filesystem_project_response(ProjectStore().reorder_generations(project_id, request.generation_ids))
     except ProjectStoreError as exc:
@@ -378,7 +394,7 @@ async def reorder_generations(project_id: str, request: GenerationOrderRequest) 
 
 
 @router.delete("/projects/{project_id}/generations/{generation_id}", response_model=FilesystemProjectResponse)
-async def delete_generation(project_id: str, generation_id: str) -> FilesystemProjectResponse:
+def delete_generation(project_id: str, generation_id: str) -> FilesystemProjectResponse:
     try:
         return _filesystem_project_response(ProjectStore().delete_generation(project_id, generation_id))
     except ProjectStoreError as exc:
@@ -386,7 +402,7 @@ async def delete_generation(project_id: str, generation_id: str) -> FilesystemPr
 
 
 @router.delete("/projects/{project_id}/subjects", response_model=FilesystemProjectResponse)
-async def delete_sequence_subject(project_id: str, request: SequenceSubjectDeleteRequest) -> FilesystemProjectResponse:
+def delete_sequence_subject(project_id: str, request: SequenceSubjectDeleteRequest) -> FilesystemProjectResponse:
     try:
         return _filesystem_project_response(ProjectStore().delete_sequence_subject(project_id, request.subject_id))
     except ProjectStoreError as exc:
@@ -394,7 +410,7 @@ async def delete_sequence_subject(project_id: str, request: SequenceSubjectDelet
 
 
 @router.patch("/projects/{project_id}/subjects", response_model=FilesystemProjectResponse)
-async def name_sequence_subject(project_id: str, request: SequenceSubjectNameRequest) -> FilesystemProjectResponse:
+def name_sequence_subject(project_id: str, request: SequenceSubjectNameRequest) -> FilesystemProjectResponse:
     try:
         return _filesystem_project_response(ProjectStore().set_subject_narrative_name(
             project_id, request.subject_id, request.narrative_name))
@@ -403,7 +419,7 @@ async def name_sequence_subject(project_id: str, request: SequenceSubjectNameReq
 
 
 @router.post("/projects/{project_id}/save-as", response_model=FilesystemProjectResponse, status_code=201)
-async def save_project_as(project_id: str, request: ProjectSaveAsRequest) -> FilesystemProjectResponse:
+def save_project_as(project_id: str, request: ProjectSaveAsRequest) -> FilesystemProjectResponse:
     if request.story_memory is not None and (request.story_memory_generation_id is None or request.expected_project_fingerprint is None):
         raise HTTPException(400, "Story Memory Save As requires the selected Generation ID and loaded Project fingerprint")
     try:
@@ -444,7 +460,7 @@ class ClearGeneratedStateRequest(BaseModel):
 
 
 @router.post("/projects/{project_id}/clear-generated-state", response_model=FilesystemProjectResponse)
-async def clear_generated_state(project_id: UUID, request: ClearGeneratedStateRequest):
+def clear_generated_state(project_id: UUID, request: ClearGeneratedStateRequest):
     try:
         return _filesystem_project_response(ProjectStore().clear_generated_state(
             str(project_id), request.expected_project_fingerprint,
@@ -502,7 +518,7 @@ async def propose_story_next(project_id: str, request: StoryNextRequest, http_re
 
 
 @router.post("/projects/{project_id}/story-plan/next/apply", response_model=FilesystemProjectResponse)
-async def apply_story_next(project_id: str, request: StoryNextApplyRequest):
+def apply_story_next(project_id: str, request: StoryNextApplyRequest):
     try:
         return _filesystem_project_response(ProjectStore().apply_story_plan_next(project_id, request.draft))
     except ProjectStoreError as exc:
@@ -529,7 +545,7 @@ async def propose_story_initial_range(project_id: str, request: StoryInitialRang
 
 
 @router.post("/projects/{project_id}/story-plan/initial-range/apply", response_model=FilesystemProjectResponse)
-async def apply_story_initial_range(project_id: str, request: StoryInitialRangeApplyRequest):
+def apply_story_initial_range(project_id: str, request: StoryInitialRangeApplyRequest):
     try:
         return _filesystem_project_response(ProjectStore().apply_story_initial_range(project_id, request.draft))
     except ProjectStoreError as exc:
@@ -551,7 +567,7 @@ async def propose_story_insert(project_id: str, request: StoryInsertRequest, htt
 
 
 @router.post("/projects/{project_id}/story-plan/insert/apply", response_model=FilesystemProjectResponse)
-async def apply_story_insert(project_id: str, request: StoryInsertApplyRequest):
+def apply_story_insert(project_id: str, request: StoryInsertApplyRequest):
     try:
         return _filesystem_project_response(ProjectStore().apply_story_plan_insert(project_id, request.draft))
     except ProjectStoreError as exc:
@@ -573,7 +589,7 @@ async def propose_story_replan(project_id: str, request: StoryReplanRequest, htt
 
 
 @router.post("/projects/{project_id}/story-plan/replan/apply", response_model=FilesystemProjectResponse)
-async def apply_story_replan(project_id: str, request: StoryReplanApplyRequest):
+def apply_story_replan(project_id: str, request: StoryReplanApplyRequest):
     try:
         return _filesystem_project_response(ProjectStore().apply_story_plan_replan(project_id, request.draft))
     except ProjectStoreError as exc:
@@ -613,7 +629,7 @@ async def revise_project_story_plan(project_id: str, request: StoryRevisionReque
 
 
 @router.post("/projects/{project_id}/story-plan/apply", response_model=FilesystemProjectResponse)
-async def apply_project_story_plan(project_id: str, request: StoryApplyRequest):
+def apply_project_story_plan(project_id: str, request: StoryApplyRequest):
     try:
         return _filesystem_project_response(ProjectStore().apply_story_plan(project_id, request.draft))
     except ProjectStoreError as exc:
@@ -674,23 +690,26 @@ async def _resolve_narrative_request(request):
 
 @router.post("/assemble")
 async def assemble(request: GenerationRequest, http_request: Request = None) -> dict:
-    request = (await run_until_disconnect(http_request, _resolve_narrative_request(request))
-               if http_request is not None else await _resolve_narrative_request(request))
-    if request.workspace.dialogue.strip():
-        initial = assemble_prompt(workspace_for_h3(request.prompt_workspace), request.llm.supports_vision,
-                                  request.narrative_subjects, request.continuity_context, request.story_context)
-        try:
-            preflight_request_capacity(prepare_messages(initial.messages, request.llm.reasoning_mode), request.llm, purpose="H3 generation")
-        except LLMBackendError as exc:
-            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
-    resolution = await resolve_dialogue(request.workspace, request.llm)
-    request = request.model_copy(update={"workspace": request.workspace.model_copy(update={"dialogue_resolution": resolution})})
-    assembled = assemble_prompt(workspace_for_h3(request.prompt_workspace), request.llm.supports_vision, request.narrative_subjects, request.continuity_context, request.story_context)
-    capacity = request_capacity_diagnostics(prepare_messages(assembled.messages, request.llm.reasoning_mode), request.llm)
+    try:
+        request = (await run_until_disconnect(http_request, _resolve_narrative_request(request))
+                   if http_request is not None else await _resolve_narrative_request(request))
+        # Instructions inspects existing authority. Only the explicit dialogue
+        # refresh (or generation) may obtain new Spoken Output.
+        workspace = request.prompt_workspace
+        has_dialogue = bool(workspace.dialogue.strip())
+        if has_dialogue:
+            workspace = workspace_for_h3(workspace)
+        assembled = assemble_prompt(workspace, request.llm.supports_vision, request.narrative_subjects,
+                                    request.continuity_context, request.story_context)
+        messages = prepare_messages(assembled.messages, request.llm.reasoning_mode)
+        capacity = (preflight_request_capacity(messages, request.llm, purpose="H3 generation")
+                    if has_dialogue else request_capacity_diagnostics(messages, request.llm))
+    except LLMBackendError as exc:
+        raise _http_error(exc) from exc
     return {
         "instructions": assembled.inspector_text,
         "warnings": assembled.warnings,
-        "manifest": build_reference_manifest(request.prompt_workspace, request.narrative_subjects),
+        "manifest": build_reference_manifest(workspace, request.narrative_subjects),
         "capacity": capacity,
     }
 
@@ -707,8 +726,7 @@ async def resolve_exact_dialogue(request: DialogueResolutionRequest) -> Dialogue
                 "llm": request.llm}))
         resolution = await resolve_dialogue(request.workspace, request.llm)
         if native_request is not None:
-            from miniconstruct.generation import revalidate_native_authoring
-            revalidate_native_authoring(native_request)
+            await revalidate_native_authoring_async(native_request)
         return DialogueResolutionResponse(resolution=resolution)
     except ProjectStoreError as exc:
         raise _filesystem_project_error(exc) from exc
@@ -717,7 +735,7 @@ async def resolve_exact_dialogue(request: DialogueResolutionRequest) -> Dialogue
 
 
 @router.post("/reference-manifest")
-async def reference_manifest(request: ReferenceManifestRequest) -> dict:
+def reference_manifest(request: ReferenceManifestRequest) -> dict:
     """Return canonical H3 labels for the live authoring state."""
     projection = Workspace.model_construct(mode=request.mode, assets=request.assets, subjects=request.subjects)
     from miniconstruct.execution_routing import prompt_projection
@@ -746,39 +764,53 @@ async def validate_project(project: ProjectEnvelope) -> dict:
 @router.post("/validate")
 async def validate(request: ValidationRequest) -> dict:
     from miniconstruct.execution_routing import prompt_projection
+    from miniconstruct.take_store import invalid, transaction
+
+    saved_story = bool(request.filesystem_project_id and request.authoring_path == "story")
+    # An audit needs only the validator inputs; using the full generation
+    # request would require unrelated authoring fields and could infer Subjects.
+    workspace = Workspace.model_construct(
+        mode=request.mode, assets=request.assets, subjects=request.subjects,
+        duration_seconds=request.duration_seconds, shots=request.shots, dialogue=request.dialogue,
+        dialogue_language=request.dialogue_language, dialogue_resolution=request.dialogue_resolution,
+    )
     try:
-        dialogue_workspace = (ProjectStore().read_generation(request.filesystem_project_id, request.generation_id).workspace
-            if request.filesystem_project_id else Workspace.model_construct(dialogue=request.dialogue,
-                dialogue_language=request.dialogue_language, dialogue_resolution=request.dialogue_resolution))
-        projection = Workspace.model_construct(mode=request.mode, assets=request.assets)
         if request.filesystem_project_id:
-            handoff = await ProjectStore().visual_handoff_async(request.filesystem_project_id, request.generation_id,
-                                                               projection, materialize=True)
-            projection = handoff.workspace(projection)
-        projection = prompt_projection(projection, request.execution_routing)
+            project_id, generation_id = request.filesystem_project_id, request.generation_id
+
+            def read_saved_authority():
+                store = ProjectStore()
+                if saved_story:
+                    if not generation_id:
+                        raise invalid("Format Audit from Story requires a saved Generation")
+                    with transaction():
+                        saved = store.read_generation(project_id, generation_id).workspace
+                        handoff = store.visual_handoff(project_id, generation_id, saved, strict=False)
+                    return store, generation_id, saved, handoff.identity
+                document = (store.read_generation(project_id, generation_id)
+                            if generation_id else store.load_project(project_id))
+                return store, generation_id or document.active_generation_id, document.workspace, None
+
+            store, selected_generation_id, saved, handoff_identity = await run_in_threadpool(read_saved_authority)
+            if saved_story:
+                workspace = saved
+            else:
+                # One-shot keeps the live mode, timing, References and Subjects.
+                # Saved Exact Dialogue and Sequence Language own the spoken audit.
+                workspace = workspace.model_copy(update={"dialogue": saved.dialogue,
+                    "dialogue_language": saved.dialogue_language, "dialogue_resolution": saved.dialogue_resolution})
+            handoff = await store.visual_handoff_async(project_id, selected_generation_id, workspace, materialize=True)
+            if saved_story and handoff.identity != handoff_identity:
+                raise invalid("Endpoint source or Visual Handoff changed during request assembly; retry")
+            workspace = handoff.workspace(workspace)
+        workspace = prompt_projection(workspace, request.execution_routing)
     except ProjectStoreError as exc:
         raise _filesystem_project_error(exc) from exc
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
-    has_dialogue = bool(dialogue_workspace.dialogue.strip())
-    resolution_required = has_dialogue and dialogue_workspace.dialogue_language != DialogueLanguage.AS_WRITTEN
-    dialogue_current = not resolution_required or resolution_is_current(dialogue_workspace)
-    dialogue = workspace_for_h3(dialogue_workspace).dialogue if has_dialogue and dialogue_current else ""
-    result = validate_prompt(
-        request.prompt,
-        request.mode,
-        request.duration_seconds,
-        projection.assets,
-        dialogue,
-        request.shots,
-        native_i2va=projection._native_i2va,
-    )
-    if resolution_required and not dialogue_current:
-        from miniconstruct.models.api import ValidationFinding
-        result.findings.append(ValidationFinding(severity="WARNING", code="spoken_output_unavailable",
-            message="Current resolved Spoken Output is missing or stale; exact translated-dialogue comparison was skipped.",
-            category="workspace_consistency"))
-    return result.model_dump()
+
+    workspace, spoken_available = inspection_spoken_output(workspace)
+    return validate_inspection_prompt(request.prompt, workspace, dialogue_payload_available=spoken_available).model_dump()
 
 
 @router.post("/generate", response_model=GenerationResponse)
@@ -804,19 +836,19 @@ async def stream_generation_events(
     """Stream one immutable request snapshot; cancellation closes its client."""
     assembly_started = time.perf_counter()
     request = await _resolve_narrative_request(request)
-    resolution = await resolve_dialogue(request.workspace, request.llm)
-    authoring_workspace = request.workspace.model_copy(update={"dialogue_resolution": resolution})
-    request = request.model_copy(update={"workspace": authoring_workspace})
-    prompt_workspace = workspace_for_h3(request.prompt_workspace)
-    assembled = assemble_prompt(prompt_workspace, request.llm.supports_vision, request.narrative_subjects, request.continuity_context, request.story_context)
-    assembly_ms = (time.perf_counter() - assembly_started) * 1000
-    preview_payload, _ = build_generation_payload(
-        request.llm.model_copy(update={"seed": None}), assembled.messages, stream=True
-    )
     try:
+        resolution = await resolve_dialogue(request.workspace, request.llm)
+        authoring_workspace = request.workspace.model_copy(update={"dialogue_resolution": resolution})
+        request = request.model_copy(update={"workspace": authoring_workspace})
+        prompt_workspace = workspace_for_h3(request.prompt_workspace)
+        assembled = assemble_prompt(prompt_workspace, request.llm.supports_vision, request.narrative_subjects, request.continuity_context, request.story_context)
+        assembly_ms = (time.perf_counter() - assembly_started) * 1000
+        preview_payload, _ = build_generation_payload(
+            request.llm.model_copy(update={"seed": None}), assembled.messages, stream=True
+        )
         capacity = preflight_request_capacity(preview_payload["messages"], request.llm, purpose="H3 generation")
     except LLMBackendError as exc:
-        yield _stream_event("error", {"variation": 0, "message": str(exc), "partial": False})
+        yield _stream_event("error", {"variation": 0, "message": exc.safe_message, "partial": False})
         return
     fingerprint = cache_input_fingerprint(preview_payload)
     image_dimensions = [
@@ -860,8 +892,7 @@ async def stream_generation_events(
     })
     try:
         for variation_index, seed in enumerate(_resolved_generation_seeds(request)):
-            from miniconstruct.generation import revalidate_native_authoring
-            revalidate_native_authoring(request)
+            await revalidate_native_authoring_async(request)
             settings = request.llm.model_copy(update={"seed": seed})
             async with client_factory(settings) as client:
                 yield _stream_event("variation_start", {"variation": variation_index, "seed": seed})
@@ -935,13 +966,12 @@ async def stream_generation_events(
                 except LLMBackendError as exc:
                     yield _stream_event("error", {
                         "variation": variation_index,
-                        "message": str(exc),
+                        "message": exc.safe_message,
                         "partial": bool(parts),
                     })
                     return
                 prompt = "".join(parts)
-                from miniconstruct.generation import revalidate_native_authoring
-                revalidate_native_authoring(request)
+                await revalidate_native_authoring_async(request)
                 validation = validate_workspace_prompt(prompt, prompt_workspace)
                 completed_at = time.perf_counter()
                 yield _stream_event("complete", {
@@ -978,11 +1008,12 @@ async def stream_revision_events(
     client_factory: Callable[[LLMSettings], OpenAICompatibleClient] = OpenAICompatibleClient,
 ) -> AsyncIterator[str]:
     request = await _resolve_narrative_request(request)
-    assembled = assemble_revision_prompt(request)
     try:
+        workspace, spoken_available = inspection_spoken_output(request.prompt_workspace)
+        assembled = assemble_revision_prompt(request)
         capacity = preflight_request_capacity(prepare_messages(assembled.messages, request.llm.reasoning_mode), request.llm, purpose="H3 revision")
     except LLMBackendError as exc:
-        yield _stream_event("error", {"message": str(exc), "partial": False})
+        yield _stream_event("error", {"message": exc.safe_message, "partial": False})
         return
     yield _stream_event("start", {"warnings": assembled.warnings + ([capacity["completionBudgetWarning"]] if capacity["completionBudgetWarning"] else []),
                                   "capacity": capacity, "outputIndex": request.output_index})
@@ -1003,7 +1034,7 @@ async def stream_revision_events(
                         replacement_parts.append(upstream_event.text)
                         yield _stream_event("delta", {"text": upstream_event.text})
             except LLMBackendError as exc:
-                yield _stream_event("error", {"message": str(exc), "partial": bool(replacement_parts)})
+                yield _stream_event("error", {"message": exc.safe_message, "partial": bool(replacement_parts)})
                 return
         replacement = "".join(replacement_parts)
         invalid = validate_replacement(request.selection, replacement)
@@ -1011,8 +1042,8 @@ async def stream_revision_events(
             yield _stream_event("error", {"message": invalid, "partial": bool(replacement)})
             return
         candidate = splice_revision(request.selection, replacement)
-        validation = validate_workspace_prompt(candidate, request.prompt_workspace)
-        original_validation = validate_workspace_prompt(request.selection.full_prompt, request.prompt_workspace)
+        validation = validate_inspection_prompt(candidate, workspace, dialogue_payload_available=spoken_available)
+        original_validation = validate_inspection_prompt(request.selection.full_prompt, workspace, dialogue_payload_available=spoken_available)
         yield _stream_event("complete", {
             "replacement": replacement,
             "candidatePrompt": candidate,
@@ -1038,37 +1069,38 @@ async def revise_stream(request: RevisionRequest, http_request: Request = None) 
     )
 
 
-@router.post("/repair", response_model=GeneratedVariation)
-async def repair(repair_request: RepairRequest, http_request: Request = None) -> GeneratedVariation:
+@router.post("/repair", response_model=RepairResult)
+async def repair(repair_request: RepairRequest, http_request: Request = None) -> RepairResult:
     request = (await run_until_disconnect(http_request, _resolve_narrative_request(repair_request))
                if http_request is not None else await _resolve_narrative_request(repair_request))
-    current_validation = validate_workspace_prompt(request.prompt, request.prompt_workspace)
-    structural_failures = [
-        finding
-        for finding in current_validation.findings
-        if finding.severity == "ERROR" and finding.category == "structural"
-    ]
+    workspace, spoken_available = inspection_spoken_output(request.prompt_workspace)
+    provenance = dict(referenceMap=request.reference_map, sourceFingerprint=request.source_fingerprint,
+                      authoringPath=request.authoring_path)
+
+    def structural_errors(validation):
+        return [finding for finding in validation.findings if finding.severity == "ERROR" and finding.category == "structural"]
+
+    current_validation = validate_inspection_prompt(request.prompt, workspace, dialogue_payload_available=spoken_available)
+    structural_failures = structural_errors(current_validation)
     if not structural_failures:
-        return GeneratedVariation(referenceMap=request.reference_map, sourceFingerprint=request.source_fingerprint, authoringPath=request.authoring_path, prompt=request.prompt, validation=current_validation)
+        return RepairResult(**provenance, repairStatus="unchanged", prompt=request.prompt, validation=current_validation)
     normalized_prompt = normalize_comparison_scale_references(
-        canonicalize_bare_reference_labels(request.prompt, request.workspace.mode), request.workspace,
+        canonicalize_bare_reference_labels(request.prompt, workspace.mode), request.workspace,
     )
     normalized_prompt = repair_identity_provenance(
-        normalized_prompt, request.prompt_workspace, current_validation.findings,
+        normalized_prompt, workspace, current_validation.findings,
     )
-    normalized_validation = validate_workspace_prompt(normalized_prompt, request.prompt_workspace)
-    remaining_failures = [
-        finding
-        for finding in normalized_validation.findings
-        if finding.severity == "ERROR" and finding.category == "structural"
-    ]
+    normalized_prompt = repair_retention_visibility(normalized_prompt, request)
+    normalized_prompt = repair_final_shot_end(normalized_prompt, workspace)
+    preservation_error = repair_spoken_payload_error(request.prompt, normalized_prompt, workspace)
+    if preservation_error:
+        return RepairResult(**provenance, repairStatus="unresolved", prompt=request.prompt,
+                            validation=current_validation, warnings=[
+                                "Format repair could not safely apply the correction. " + preservation_error])
+    normalized_validation = validate_inspection_prompt(normalized_prompt, workspace, dialogue_payload_available=spoken_available)
+    remaining_failures = structural_errors(normalized_validation)
     if not remaining_failures:
-        return GeneratedVariation(
-            referenceMap=request.reference_map, sourceFingerprint=request.source_fingerprint,
-            authoringPath=request.authoring_path,
-            prompt=normalized_prompt,
-            validation=normalized_validation,
-        )
+        return RepairResult(**provenance, repairStatus="repaired", prompt=normalized_prompt, validation=normalized_validation)
     assembled = assemble_repair_prompt(request.model_copy(update={"prompt": normalized_prompt}), remaining_failures)
     try:
         # Repair is deliberately syntax-focused: it neither resolves nor sends a creative seed.
@@ -1082,8 +1114,34 @@ async def repair(repair_request: RepairRequest, http_request: Request = None) ->
     except LLMBackendError as exc:
         raise _http_error(exc) from exc
     prompt = normalize_comparison_scale_references(
-        canonicalize_bare_reference_labels(prompt, request.workspace.mode), request.workspace, normalized_prompt,
+        canonicalize_bare_reference_labels(prompt, workspace.mode), request.workspace, normalized_prompt,
     )
-    return GeneratedVariation(referenceMap=request.reference_map, sourceFingerprint=request.source_fingerprint, authoringPath=request.authoring_path, prompt=prompt,
-                              validation=validate_workspace_prompt(prompt, request.prompt_workspace),
-                              warnings=[capacity["completionBudgetWarning"]] if capacity["completionBudgetWarning"] else [])
+    validation = validate_inspection_prompt(prompt, workspace, dialogue_payload_available=spoken_available)
+    unresolved = structural_errors(validation)
+    # Structural errors must all clear. Other errors may already belong to the
+    # edited prompt. Compare individual findings, including repeated ones.
+    def unrelated_errors(report):
+        return Counter((item.category, item.code, item.message) for item in report.findings
+                       if item.severity == "ERROR" and item.category != "structural")
+
+    baseline_errors = unrelated_errors(current_validation) & unrelated_errors(normalized_validation)
+    new_errors = unrelated_errors(validation) - baseline_errors
+    preservation_error = (repair_spoken_payload_error(request.prompt, prompt, workspace)
+                          or repair_preservation_error(
+                              normalized_prompt, prompt, workspace, remaining_failures, request.narrative_subjects,
+                          ))
+    warnings = [capacity["completionBudgetWarning"]] if capacity["completionBudgetWarning"] else []
+    if unresolved or new_errors or preservation_error:
+        guidance = []
+        if preservation_error:
+            guidance.append(preservation_error)
+        for category, _, message in new_errors:
+            guidance.append(f"The repair introduced a {category.replace('_', ' ')} error. Preserve the original content when correcting the format. {message}")
+        if any(item.code.startswith("retention_") for item in unresolved):
+            guidance.append("Review the flagged shots. Add the established Subject label where the Subject is visible, or remove that shot from the Subject's appearance list.")
+        if any(item.code.startswith("shot_") or item.code.endswith("shot_time") for item in unresolved):
+            guidance.append("Review the flagged cut or end times and leave positive time for each shot within the selected duration.")
+        warnings.insert(0, "Format repair could not safely apply the correction. " + " ".join(guidance + [item.message for item in unresolved]))
+        return RepairResult(**provenance, repairStatus="unresolved", prompt=request.prompt,
+                            validation=current_validation, warnings=warnings)
+    return RepairResult(**provenance, repairStatus="repaired", prompt=prompt, validation=validation, warnings=warnings)

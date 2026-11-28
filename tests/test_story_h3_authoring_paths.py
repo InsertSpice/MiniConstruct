@@ -2,21 +2,85 @@
 import json
 
 import pytest
+from fastapi.testclient import TestClient
 
+from miniconstruct.api import routes
+from miniconstruct.app import app
 from miniconstruct.execution_authoring import execution_authoring_fingerprint
 from miniconstruct.execution_state import HistoryAdoptionWrite, ManualEditAdoptionWrite, SelectionWrite
 from miniconstruct.generation import resolve_narrative_request
 from miniconstruct.h3.builder import assemble_prompt
+from miniconstruct.llm.client import LLMStreamEvent
 from miniconstruct.models.api import GenerationRequest, LLMSettings
 from miniconstruct.models.story_operations import StoryInitialRangeRequest, StoryReplanRequest
 from miniconstruct.project_store import ProjectStore
 from miniconstruct.story_operations import build_initial_range, plan_replan
 from test_validator import VALID_BASE
 from test_story_replan import OfflineReplanClient, prompt_context
+from test_revision import ScriptedClient, decode_event
 
 
 LLM = LLMSettings.model_validate({"modelId": "offline", "endpoint": {
     "id": "offline", "displayName": "Offline", "baseUrl": "http://never.test/v1"}})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("authoring_path", "control_duration", "effective"), [
+    ("one_shot", 14, 14), ("one_shot", 15, 15), ("story", 15, 14),
+])
+async def test_stream_and_format_audit_use_the_authoring_paths_actual_duration(
+    tmp_path, monkeypatch, workspace_factory, authoring_path, control_duration, effective,
+):
+    monkeypatch.setenv("MINICONSTRUCT_PROJECTS_ROOT", str(tmp_path / "projects"))
+    store = ProjectStore()
+    first = store.create_project(workspace_factory(durationSeconds=8), story_idea="A cycling montage.")
+    second = store.create_generation(first.project_id)
+    workspace = second.workspace.model_copy(update={"duration_seconds": 14, "creative_request": "A cyclist waits, then crosses."})
+    store.save_project(first.project_id, workspace, planning={"scenePlan": "The cyclist waits, then crosses the street."})
+    store.activate_generation(first.project_id, first.active_generation_id)
+    identifiers = {"filesystemProjectId": first.project_id, "generationId": second.active_generation_id,
+                   "authoringPath": authoring_path}
+    request = GenerationRequest.model_validate({**identifiers,
+        "workspace": {**workspace.model_dump(mode="json", by_alias=True), "durationSeconds": control_duration},
+        "llm": LLM.model_dump(mode="json", by_alias=True),
+    })
+    prompt = VALID_BASE.replace("00:03.500", "00:14.500")
+
+    class DurationWriter(ScriptedClient):
+        async def stream_events(self, messages):
+            assert f"{effective}-second duration is a hard endpoint" in messages[0]["content"]
+            yield LLMStreamEvent("content", prompt)
+
+    events = [decode_event(item) async for item in routes.stream_generation_events(request, lambda _: DurationWriter(None, []))]
+    complete = next(data for event, data in events if event == "complete")
+    audit = TestClient(app).post("/api/validate", json={**identifiers, "prompt": prompt, "mode": "T2VA", "durationSeconds": control_duration})
+    assert audit.status_code == 200, audit.text
+    assert complete["validation"] == audit.json()
+    assert audit.json()["valid"] is (effective == 15)
+
+
+@pytest.mark.asyncio
+async def test_story_repair_passes_saved_scene_and_duration_to_model(tmp_path, monkeypatch, workspace_factory):
+    from miniconstruct.models.api import RepairRequest
+    from test_repair import RepairClient
+
+    monkeypatch.setenv("MINICONSTRUCT_PROJECTS_ROOT", str(tmp_path / "projects"))
+    store = ProjectStore()
+    project = store.create_project(workspace_factory(durationSeconds=14), story_idea="A cycling montage.")
+    store.save_project(project.project_id, project.workspace, planning={"scenePlan": "The cyclist waits for a break in traffic."})
+    malformed = VALID_BASE.replace("00:03.500", "00:14.500")
+    client = RepairClient(VALID_BASE)
+    monkeypatch.setattr(routes, "OpenAICompatibleClient", lambda _: client)
+
+    result = await routes.repair(RepairRequest.model_validate({
+        "filesystemProjectId": project.project_id, "generationId": project.active_generation_id,
+        "authoringPath": "story", "workspace": {**project.workspace.model_dump(by_alias=True), "durationSeconds": 15},
+        "llm": LLM.model_dump(by_alias=True), "prompt": malformed,
+    }))
+
+    assert result.repair_status == "repaired" and result.validation.valid and result.prompt == VALID_BASE
+    assert "14-second duration is a hard endpoint" in client.messages[0]["content"]
+    assert "The cyclist waits for a break in traffic." in client.messages[-1]["content"]
 
 
 class StoryWriter:

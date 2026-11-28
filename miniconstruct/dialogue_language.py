@@ -56,6 +56,37 @@ def workspace_for_h3(workspace: Workspace) -> Workspace:
     return workspace.model_copy(update={"dialogue": exact_dialogue(workspace)})
 
 
+def inspection_spoken_output(workspace: Workspace) -> tuple[Workspace, bool]:
+    """Project current speech without requiring or requesting a translation.
+
+    Unlike generation, inspection/editing may proceed with unavailable speech.
+    Never expose the authored source or a stale resolution as spoken authority.
+    Apply only to an already resolved, reference-projected Workspace.
+    """
+    if not workspace.dialogue.strip():
+        return workspace, True
+    if resolution_is_current(workspace):
+        return workspace_for_h3(workspace), True
+    return workspace.model_copy(update={"dialogue": "", "dialogue_resolution": None}), False
+
+
+def inspection_story_context(story_context, workspace: Workspace):
+    """Keep saved Story context, but use the same transient spoken authority."""
+    if story_context is None:
+        return None
+    return {**story_context, "currentGeneration": {
+        **story_context["currentGeneration"], "dialogue": workspace.dialogue,
+    }}
+
+
+def unavailable_spoken_output_policy(workspace: Workspace) -> str:
+    language = DIALOGUE_LANGUAGE_LABELS[workspace.dialogue_language]
+    return (f"Current resolved Spoken Output is missing or stale. The Sequence dialogue language is {language}; "
+            f"use [{language}] as the leading H3 language metadata. Preserve the existing spoken payloads "
+            "exactly, including wording, punctuation, occurrence count and order. Do not translate, "
+            "reconcile, restore, or infer spoken words from the authoring context.")
+
+
 def story_dialogue_policy(language: DialogueLanguage) -> str:
     speaker_policy = (" When authoring more than one distinct vocal event or speaker turn, use the existing canonical Name: or Subject N: textual speaker-label syntax on separate lines. A single utterance containing a pause or ellipsis remains one exact utterance; do not split it across Subjects by punctuation or order.")
     if language == DialogueLanguage.AS_WRITTEN:

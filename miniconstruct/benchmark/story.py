@@ -23,7 +23,7 @@ from miniconstruct.models.planning import RelationshipToPrevious
 from miniconstruct.project_store import ProjectStore, ProjectStoreError
 
 from .recording import (
-    RecordingCaptureError, RecordingClient, SingleAttemptClient, require_single_recorded_request,
+    RecordingCaptureError, RecordingClient, SingleAttemptClient, SingleRequestBudget, require_single_recorded_request,
 )
 from .runner import (
     _check_result, _effective_request_parameters, _load_workspace_file,
@@ -629,6 +629,96 @@ def _sanitize(value, sensitive):
     return value
 
 
+def _story_recording_factory(runner, raw_outputs, recorders):
+    factory = SingleAttemptClient if runner.client_factory is OpenAICompatibleClient else runner.client_factory
+    budget = SingleRequestBudget()
+
+    def make_client(settings):
+        recorder = RecordingClient(factory(settings), raw_outputs, settings, request_budget=budget)
+        recorders.append(recorder)
+        if recorder.capture is None and not recorder.offline_stub:
+            raise RecordingCaptureError("Story benchmark client has no observable HTTP dispatch accounting")
+        return recorder
+
+    return make_client
+
+
+def _story_request_parameters(payload):
+    parameters = _effective_request_parameters(payload)
+    if "response_format" in payload:
+        parameters["response_format"] = payload["response_format"]
+    return parameters
+
+
+def _request_accounting(recorders, settings):
+    captures = [recorder.capture for recorder in recorders if recorder.capture is not None]
+    attempts = [payload for capture in captures for payload in capture.payloads]
+    logical_count = sum(recorder.logical_invocations for recorder in recorders)
+    offline = any(recorder.offline_stub and recorder.capture is None for recorder in recorders)
+    unobservable = any(recorder.capture is None and not recorder.offline_stub for recorder in recorders)
+    mixed = bool(captures and any(recorder.offline_stub and recorder.logical_invocations
+                                  for recorder in recorders if recorder.capture is None))
+    offline_only = not captures and offline
+    return {
+        "evidence": "unobservable" if unobservable or mixed else "offline_logical" if offline_only else "http_dispatch",
+        "attemptCount": None if unobservable or mixed or offline_only else len(attempts),
+        "logicalInvocationCount": logical_count,
+        "blockedDispatchCount": sum(capture.blocked for capture in captures),
+        "requestedSeed": settings.seed,
+        "attempts": [{
+            "seedIncluded": None if payload is None else "seed" in payload,
+            "requestParameters": None if payload is None else _story_request_parameters(payload),
+        } for payload in attempts],
+    }
+
+
+def _story_request_evidence(recorders, settings, image_mappings):
+    evidence = {"requestAccounting": _request_accounting(recorders, settings)}
+    try:
+        client = require_single_recorded_request(recorders)
+    except RecordingCaptureError:
+        # Keep unambiguous timing even if generation failed before dispatch.
+        invoked = [recorder for recorder in recorders if recorder.logical_invocations]
+        if len(invoked) == 1:
+            evidence["provider"] = _story_provider_evidence(invoked[0])
+        return evidence
+
+    payload = client.payload
+    seed = _seed_provenance(
+        requested_seed=settings.seed, mode=settings.seed_mode.value,
+        effective_seed=getattr(client, "effective_seed", None),
+        seed_unsupported=bool(getattr(client, "seed_unsupported", False)),
+        known_unsupported=bool(getattr(client, "seed_known_unsupported", False)),
+        final_request_included_seed="seed" in payload,
+    )
+    if client.capture is not None and not client.completed_generation:
+        seed["effective"] = None
+        if settings.seed is not None:
+            seed["status"] = "rejected" if client.seed_rejected else "not_confirmed"
+    evidence.update(
+        modelInput=_messages_provenance(payload["messages"], image_mappings),
+        effectiveRequest=_story_request_parameters(payload),
+        seed=seed,
+        provider=_story_provider_evidence(client),
+    )
+    return evidence
+
+
+def _story_provider_evidence(client):
+    return {
+        "usage": getattr(client, "last_usage", None),
+        "requestDurationMs": client.last_request_duration_ms,
+        "compatibilityFallback": bool(getattr(client, "compatibility_fallback", False)),
+        "generationCompleted": client.completed_generation,
+    }
+
+
+def _story_error_category(exc):
+    if isinstance(exc, RecordingCaptureError):
+        return "benchmark_instrumentation"
+    return getattr(exc, "category", "production_validation")
+
+
 def _stress_check(check_id, description, passed, **evidence):
     """Use the normal result vocabulary without turning prose into a score."""
     return {"id": check_id, "description": description, "passed": bool(passed), "evidence": evidence}
@@ -816,7 +906,8 @@ async def run_story_longform_stress(runner, profile, case, case_dir):
     settings = runner._story_settings(profile)
     base = runner._planner_skip_result(profile, case, settings=settings)
     base.pop("skip")
-    base["settings"].update(repair="never", automaticRetry="never", llmJudge="none")
+    base["settings"].update(repair="never", automaticRetry="never", llmJudge="none", transport="per_phase")
+    base["generationTransport"] = "per_phase"
     base["providerModel"] = {"modelId": profile.model_id, "endpointId": profile.endpoint.id}
     base.update(
         stateful=True,
@@ -829,7 +920,7 @@ async def run_story_longform_stress(runner, profile, case, case_dir):
     sensitive = [str(runner.source_root)] if runner.source_root else []
     if settings.endpoint.api_key:
         sensitive.append(settings.endpoint.api_key.get_secret_value())
-    raw_outputs, captured = [], []
+    raw_outputs = []
     failed_phase_evidence = None
     started = time.perf_counter()
 
@@ -870,71 +961,45 @@ async def run_story_longform_stress(runner, profile, case, case_dir):
                     image_mappings.setdefault(digest, []).extend({"sourceGenerationId": generation.generation_id, **mapping}
                                                                   for mapping in mappings)
 
-            factory = SingleAttemptClient if runner.client_factory is OpenAICompatibleClient else runner.client_factory
-
-            def recording_factory(llm):
-                client = RecordingClient(factory(llm), raw_outputs, llm)
-                captured.append(client)
-                return client
-
             async def apply_phase(name, operation, request, operation_snapshot, *, optional_review=False):
                 nonlocal failed_phase_evidence
                 before = store.read_story_snapshot(snapshot.manifest.project_id)
                 raw_start = len(raw_outputs)
-                capture_start = len(captured)
+                captured = []
+                recording_factory = _story_recording_factory(runner, raw_outputs, captured)
                 try:
                     if operation == "next":
-                        plan = await plan_next(store, before.manifest.project_id, request, recording_factory)
-                        states = next_memory_states(operation_snapshot, plan)
-                        store.apply_story_plan_next(before.manifest.project_id, plan)
+                        planner, apply = plan_next, store.apply_story_plan_next
                     elif operation == "replan":
-                        plan = await plan_replan(store, before.manifest.project_id, request, recording_factory)
-                        states = replan_memory_states(operation_snapshot, plan)
-                        store.apply_story_plan_replan(before.manifest.project_id, plan)
+                        planner, apply = plan_replan, store.apply_story_plan_replan
                     else:
-                        plan = await plan_insert(store, before.manifest.project_id, request, recording_factory)
-                        states = next_memory_states(operation_snapshot, plan)
-                        store.apply_story_plan_insert(before.manifest.project_id, plan)
-                except (LLMBackendError, ProjectStoreError, ValueError) as exc:
-                    try:
-                        client = require_single_recorded_request(captured[capture_start:])
-                    except RecordingCaptureError:
-                        client = None
-                    payload = getattr(client, "payload", None)
-                    effective_request = _effective_request_parameters(payload) if payload else None
+                        planner, apply = plan_insert, store.apply_story_plan_insert
+                    plan = await planner(store, before.manifest.project_id, request, recording_factory)
+                    client = require_single_recorded_request(captured)
+                    states = (replan_memory_states if operation == "replan" else next_memory_states)(
+                        operation_snapshot, plan,
+                    )
+                    apply(before.manifest.project_id, plan)
+                except (RecordingCaptureError, LLMBackendError, ProjectStoreError, ValueError) as exc:
                     failed_phase_evidence = {
                         "phase": name,
                         "operation": operation,
                         "instruction": request.instruction,
                         "canonicalGenerationCountBefore": len(before.generations),
-                        "modelInput": _messages_provenance(payload["messages"], image_mappings) if payload else None,
-                        "effectiveRequest": effective_request,
-                        "requestedReasoningMode": getattr(
-                            getattr(getattr(client, "settings", None), "reasoning_mode", None), "value", None,
-                        ),
-                        "seed": _seed_provenance(
-                            requested_seed=getattr(getattr(client, "settings", None), "seed", None),
-                            mode=getattr(getattr(getattr(client, "settings", None), "seed_mode", None), "value", "backend_default"),
-                            effective_seed=getattr(client, "effective_seed", None),
-                            seed_unsupported=bool(getattr(client, "seed_unsupported", False)),
-                            known_unsupported=bool(getattr(client, "seed_known_unsupported", False)),
-                            final_request_included_seed=bool(payload and "seed" in payload),
-                        ),
+                        **_story_request_evidence(captured, settings, image_mappings),
+                        "requestedReasoningMode": settings.reasoning_mode.value,
                         "rawModelOutput": raw_outputs[-1] if len(raw_outputs) > raw_start else None,
-                        "provider": {
-                            "usage": getattr(client, "last_usage", None),
-                            "requestDurationMs": getattr(client, "last_request_duration_ms", None),
-                            "compatibilityFallback": bool(getattr(client, "compatibility_fallback", False)),
-                        },
                         "error": {
-                            "category": getattr(exc, "category", "production_validation"),
-                            "message": str(exc),
+                            "category": _story_error_category(exc),
+                            "message": exc.safe_message if isinstance(exc, LLMBackendError) else str(exc),
+                            "statusCode": getattr(exc, "status_code", None),
+                            "upstreamStatus": getattr(exc, "upstream_status", None),
                         },
                     }
                     raise
                 after = store.read_story_snapshot(before.manifest.project_id)
-                client = require_single_recorded_request(captured[capture_start:])
-                model_input = _messages_provenance(client.payload["messages"], image_mappings)
+                request_evidence = _story_request_evidence(captured, settings, image_mappings)
+                model_input = request_evidence["modelInput"]
                 context = _request_context(client.payload)
                 raw_output = raw_outputs[-1] if len(raw_outputs) > raw_start else None
                 phase = {
@@ -945,21 +1010,7 @@ async def run_story_longform_stress(runner, profile, case, case_dir):
                     "canonicalGenerationCountAfter": len(after.generations),
                     "structuredStoryPlannerOutput": plan.model_dump(mode="json", by_alias=True),
                     "rawModelOutput": raw_output,
-                    "modelInput": model_input,
-                    "effectiveRequest": _effective_request_parameters(client.payload),
-                    "seed": _seed_provenance(
-                        requested_seed=getattr(client.settings, "seed", None),
-                        mode=getattr(getattr(client.settings, "seed_mode", None), "value", "backend_default"),
-                        effective_seed=getattr(client, "effective_seed", None),
-                        seed_unsupported=bool(getattr(client, "seed_unsupported", False)),
-                        known_unsupported=bool(getattr(client, "seed_known_unsupported", False)),
-                        final_request_included_seed=bool("seed" in client.payload),
-                    ),
-                    "provider": {
-                        "usage": getattr(client, "last_usage", None),
-                        "requestDurationMs": client.last_request_duration_ms,
-                        "compatibilityFallback": bool(getattr(client, "compatibility_fallback", False)),
-                    },
+                    **request_evidence,
                     "metrics": _stress_phase_metrics(profile, before, request, model_input, raw_output, client, context, plan),
                     "storyMemoryBefore": operation_snapshot.context["storyMemory"],
                     "projectedMemoryAfterEachGeneration": [state.model_dump(mode="json", by_alias=True) for state in states],
@@ -1183,13 +1234,20 @@ async def run_story_longform_stress(runner, profile, case, case_dir):
                     "suspiciousDuplicateCount": sum(metric["suspiciousDuplicateCount"] for metric in hygiene),
                 },
             )
-    except (LLMBackendError, ProjectStoreError, ValueError) as exc:
+    except (RecordingCaptureError, LLMBackendError, ProjectStoreError, ValueError) as exc:
         base.update(
             status="error", structuralValid=False,
             failedPhase=base["failedPhase"] or ("setup" if not base["completedPhases"] else "next pending phase"),
             error={
-                "type": "provider_error" if isinstance(exc, LLMBackendError) else "production_rejection" if isinstance(exc, ProjectStoreError) else "structured_output_or_fixture_validation",
-                "message": str(exc), "statusCode": getattr(exc, "status_code", None),
+                "type": (
+                    "benchmark_instrumentation" if isinstance(exc, RecordingCaptureError)
+                    else "provider_error" if isinstance(exc, LLMBackendError) and not exc.category.startswith("story_")
+                    else "production_rejection" if isinstance(exc, ProjectStoreError)
+                    else "structured_output_or_fixture_validation"
+                ),
+                "category": _story_error_category(exc),
+                "message": exc.safe_message if isinstance(exc, LLMBackendError) else str(exc),
+                "statusCode": getattr(exc, "status_code", None),
                 "upstreamStatus": getattr(exc, "upstream_status", None),
             },
         )
@@ -1225,14 +1283,14 @@ async def run_story_case(runner, profile, case, case_dir):
     settings = runner._story_settings(profile)
     base = runner._planner_skip_result(profile, case, settings=settings)
     base.pop("skip")
-    base["settings"].update(repair="never", automaticRetry="never", llmJudge="none")
+    base["settings"].update(repair="never", automaticRetry="never", llmJudge="none", transport=None)
+    base["generationTransport"] = None
     base["providerModel"] = {"modelId": profile.model_id, "endpointId": profile.endpoint.id}
     sensitive = [str(runner.source_root)] if runner.source_root else []
     if settings.endpoint.api_key:
         sensitive.append(settings.endpoint.api_key.get_secret_value())
     started = time.perf_counter()
     captured, raw_outputs = [], []
-    recorded_client = None
     image_mappings = {}
     try:
         loaded = load_story_workspaces(case, case_dir, runner.source_root)
@@ -1268,12 +1326,7 @@ async def run_story_case(runner, profile, case, case_dir):
                 for digest, mappings in _workspace_image_mappings(scoped_case, workspace, h3_derivative=settings.story_vision_enabled).items():
                     image_mappings.setdefault(digest, []).extend({"sourceGenerationId": g.generation_id, **m} for m in mappings)
 
-            factory = SingleAttemptClient if runner.client_factory is OpenAICompatibleClient else runner.client_factory
-
-            def recording_factory(llm):
-                client = RecordingClient(factory(llm), raw_outputs, llm)
-                captured.append(client)
-                return client
+            recording_factory = _story_recording_factory(runner, raw_outputs, captured)
 
             started = time.perf_counter()
             operation_snapshot = None
@@ -1449,41 +1502,23 @@ async def run_story_case(runner, profile, case, case_dir):
             base["expectations"] = base["machineChecks"]
     except RecordingCaptureError as exc:
         base.update(status="error", structuralValid=False, error={
-            "type": "benchmark_instrumentation", "message": str(exc),
+            "type": "benchmark_instrumentation", "category": _story_error_category(exc), "message": str(exc),
             "statusCode": None, "upstreamStatus": None,
         })
     except (LLMBackendError, ProjectStoreError, ValueError, OSError) as exc:
         base.update(status="error", structuralValid=False, error={
             "type": "provider_or_validation" if isinstance(exc, LLMBackendError) else "fixture_or_validation",
-            "message": str(exc), "statusCode": getattr(exc, "status_code", None),
+            "category": _story_error_category(exc),
+            "message": exc.safe_message if isinstance(exc, LLMBackendError) else str(exc),
+            "statusCode": getattr(exc, "status_code", None),
             "upstreamStatus": getattr(exc, "upstream_status", None),
         })
     finally:
         elapsed = round((time.perf_counter() - started) * 1000, 2)
         base.update(latencyMs=elapsed, rawModelOutput=raw_outputs[-1] if raw_outputs else None)
-        if recorded_client is None:
-            try:
-                recorded_client = require_single_recorded_request(captured)
-            except RecordingCaptureError:
-                recorded_client = None
-        if recorded_client is not None:
-            client = recorded_client
-            if client.payload:
-                base["modelInput"] = _messages_provenance(client.payload["messages"], image_mappings)
-                base["effectiveRequest"] = _effective_request_parameters(client.payload)
-            settings = getattr(client, "settings", None)
-            requested_seed = getattr(settings, "seed", None)
-            seed_mode = getattr(getattr(settings, "seed_mode", None), "value", "backend_default")
-            known_unsupported = bool(getattr(client, "seed_known_unsupported", False))
-            seed_unsupported = bool(getattr(client, "seed_unsupported", False))
-            effective_seed = getattr(client, "effective_seed", None)
-            final_request_included_seed = bool(client.payload and "seed" in client.payload)
-            base["seed"] = _seed_provenance(
-                requested_seed=requested_seed, mode=seed_mode, effective_seed=effective_seed,
-                seed_unsupported=seed_unsupported, known_unsupported=known_unsupported,
-                final_request_included_seed=final_request_included_seed,
-            )
-            base["provider"] = {"usage": getattr(client, "last_usage", None),
-                                "requestDurationMs": client.last_request_duration_ms if client.last_request_duration_ms is not None else elapsed,
-                                "compatibilityFallback": bool(getattr(client, "compatibility_fallback", False))}
+        base.update(_story_request_evidence(captured, settings, image_mappings))
+        stream = base.get("effectiveRequest", {}).get("stream")
+        if base["requestAccounting"]["evidence"] == "http_dispatch" and isinstance(stream, bool):
+            transport = "streaming" if stream else "non_streaming"
+            base["generationTransport"] = base["settings"]["transport"] = transport
     return _sanitize(base, sensitive)

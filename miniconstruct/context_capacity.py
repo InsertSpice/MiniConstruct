@@ -79,14 +79,13 @@ def preflight_request_capacity(messages: list[dict[str, Any]], settings: LLMSett
             f"configured capacity {settings.context_window:,} tokens."
         )
     if purpose != "Story planning" and diagnostic["estimatedCompletionHeadroom"] < H3_MINIMUM_COMPLETION_HEADROOM_TOKENS:
-        raise LLMBackendError(
+        message = (
             f"The configured backend context capacity is too small for this {purpose} request "
             f"(estimated input {diagnostic['estimatedInputTokens']:,} tokens + {diagnostic['safetyTokens']:,} safety tokens "
             f"leaves approximately {diagnostic['estimatedCompletionHeadroom']:,} tokens for completion; "
             f"at least {H3_MINIMUM_COMPLETION_HEADROOM_TOKENS:,} estimated tokens are needed). "
             "Set the capacity to the backend's actual loaded context size or reduce request content; "
-            "MiniConstruct does not resize the backend.", 400,
-            category="h3_context_capacity",
-            safe_message="The estimated H3 input leaves too little room for completion in the configured backend context. "
-                         "Check the backend's loaded size or reduce request content.")
+            "MiniConstruct does not resize the backend."
+        )
+        raise LLMBackendError(message, 400, category="h3_context_capacity", safe_message=message)
     return diagnostic

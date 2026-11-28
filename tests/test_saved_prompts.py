@@ -109,6 +109,8 @@ def test_v3_draft_read_is_deterministic_and_preserves_bytes_until_mutation(tmp_p
     assert canonical["schemaVersion"] == 4 and "savedPromptDrafts" not in canonical
     assert canonical["savedPrompts"][gid]["prompts"][0]["id"] == str(item.id)
     assert len(canonical["savedPrompts"][gid]["prompts"]) == 2
+    updated = store.save_prompt(pid, gid, SavedPromptWrite(prompt="legacy edited", savedPromptId=item.id, expectedSha256=item.sha256))
+    assert next(entry for entry in updated.prompts if entry.id == item.id).prompt == "legacy edited"
 
 
 @pytest.mark.parametrize("version", [1, 2, 3, 4])
@@ -251,7 +253,7 @@ def test_update_and_save_as_new_preserve_identity_metadata_and_execution(tmp_pat
     store.save_project(pid, workspace_factory(durationSeconds=9))
     monkeypatch.setattr(store, "_now", lambda: "2026-10-06T01:00:00+00:00")
     def update(item, text):
-        return store.save_prompt(pid, gid, SavedPromptWrite(prompt=text, savedPromptId=item.id))
+        return store.save_prompt(pid, gid, SavedPromptWrite(prompt=text, savedPromptId=item.id, expectedSha256=item.sha256))
     updated = update(first, "  B\n雪 ")
     b = updated.prompts[0]
     assert len(updated.prompts) == 1 and b.id == first.id and b.save_number == 1
@@ -280,7 +282,7 @@ def test_update_and_save_as_new_preserve_identity_metadata_and_execution(tmp_pat
     copied_gid = copy.active_generation_id
     copied_status = store.saved_prompt_status(copy.project_id, copied_gid)
     assert copied_status == collision
-    store.save_prompt(copy.project_id, copied_gid, SavedPromptWrite(prompt="copy edit", savedPromptId=b.id))
+    store.save_prompt(copy.project_id, copied_gid, SavedPromptWrite(prompt="copy edit", savedPromptId=b.id, expectedSha256=collision.prompts[-1].sha256))
     assert store.saved_prompt_status(pid, gid) == collision
 
 
@@ -296,7 +298,7 @@ def test_update_and_save_as_new_capacity_deleted_and_wrong_owner(tmp_path, works
         sourceFingerprint=fingerprint, authoringPath="one_shot") for i in range(100)])
     store._write_execution_state(directory, state)
     target = state.saved_prompts[gid].prompts[0]
-    updated = store.save_prompt(pid, gid, SavedPromptWrite(prompt="edited", savedPromptId=target.id))
+    updated = store.save_prompt(pid, gid, SavedPromptWrite(prompt="edited", savedPromptId=target.id, expectedSha256=target.sha256))
     assert len(updated.prompts) == 100 and updated.next_save_number == 101
     before = (directory / "execution-state.json").read_bytes()
     for text in ("edited", "new"):
@@ -307,10 +309,10 @@ def test_update_and_save_as_new_capacity_deleted_and_wrong_owner(tmp_path, works
     other_project = store.create_project(workspace_factory())
     for project_id, generation_id in [(pid, other), (other_project.project_id, other_project.active_generation_id)]:
         with pytest.raises(ProjectStoreError, match="does not belong"):
-            store.save_prompt(project_id, generation_id, SavedPromptWrite(prompt="wrong", savedPromptId=target.id))
+            store.save_prompt(project_id, generation_id, SavedPromptWrite(prompt="wrong", savedPromptId=target.id, expectedSha256=target.sha256))
     store.delete_saved_prompt(pid, gid, str(target.id))
     with pytest.raises(ProjectStoreError, match="does not belong"):
-        store.save_prompt(pid, gid, SavedPromptWrite(prompt="stale", savedPromptId=target.id))
+        store.save_prompt(pid, gid, SavedPromptWrite(prompt="stale", savedPromptId=target.id, expectedSha256=target.sha256))
     new = store.save_prompt(pid, gid, SavedPromptWrite(prompt="new"))
     assert new.prompts[0].id != target.id and new.prompts[0].save_number == 101
 
@@ -324,7 +326,7 @@ def test_save_operation_api_and_validation(tmp_path, workspace_factory, monkeypa
     base = f"/api/execution/projects/{p.project_id}/generations/{p.active_generation_id}/saved-prompt"
     with TestClient(app) as client:
         first = client.put(base, json={"prompt": "A"}).json()["prompts"][0]
-        updated = client.put(base, json={"prompt": "B", "savedPromptId": first["id"]})
+        updated = client.put(base, json={"prompt": "B", "savedPromptId": first["id"], "expectedSha256": first["sha256"]})
         assert updated.status_code == 200 and len(updated.json()["prompts"]) == 1
         assert updated.json()["prompts"][0]["id"] == first["id"]
         new = client.put(base, json={"prompt": "B", "saveAsNew": True})
@@ -333,4 +335,34 @@ def test_save_operation_api_and_validation(tmp_path, workspace_factory, monkeypa
         assert client.put(base, json={"prompt": "C", "savedPromptId": first["id"], "saveAsNew": True}).status_code == 422
         assert client.put(base, json={"prompt": "", "saveAsNew": True}).status_code == 422
         client.delete(f"{base}/{first['id']}")
-        assert client.put(base, json={"prompt": "C", "savedPromptId": first["id"]}).status_code == 422
+        assert client.put(base, json={"prompt": "C", "savedPromptId": first["id"], "expectedSha256": first["sha256"]}).status_code == 422
+
+def test_stale_update_conflict_preserves_all_state_and_repeated_editing(tmp_path, workspace_factory, monkeypatch):
+    from fastapi.testclient import TestClient
+    from miniconstruct.app import app
+    from miniconstruct import project_store
+    monkeypatch.setattr(project_store, "default_projects_root", lambda: tmp_path)
+    store = ProjectStore(tmp_path); project = store.create_project(workspace_factory())
+    pid, gid = project.project_id, project.active_generation_id
+    store.adopt_manual_edit_execution_prompt(pid, gid, ManualEditAdoptionWrite(prompt="execution independent"))
+    base = f"/api/execution/projects/{pid}/generations/{gid}/saved-prompt"
+    with TestClient(app) as client:
+        original = client.put(base, json={"prompt": "original"}).json()["prompts"][0]
+        request = {"savedPromptId": original["id"], "expectedSha256": original["sha256"]}
+        first = client.put(base, json={**request, "prompt": "first", "authoringPath": "story"})
+        assert first.status_code == 200
+        updated = first.json()["prompts"][0]
+        sidecar = tmp_path / f"project-{pid}" / "execution-state.json"
+        before = sidecar.read_bytes()
+        for text in ("second", "first"):
+            conflict = client.put(base, json={**request, "prompt": text, "authoringPath": "one_shot"})
+            assert conflict.status_code == 409
+            assert "Reload" in conflict.json()["detail"] and "Save As New" in conflict.json()["detail"]
+            assert sidecar.read_bytes() == before
+        assert client.put(base, json={"prompt": "x", "savedPromptId": original["id"]}).status_code == 422
+        assert client.put(base, json={**request, "prompt": "x", "expectedSha256": "bad"}).status_code == 422
+        assert client.put(base, json={"prompt": "x", "expectedSha256": original["sha256"]}).status_code == 422
+        assert client.put(base, json={"prompt": "x", "saveAsNew": True, "expectedSha256": original["sha256"]}).status_code == 422
+        again = client.put(base, json={"prompt": "third", "savedPromptId": original["id"], "expectedSha256": updated["sha256"]})
+        assert again.status_code == 200 and again.json()["prompts"][0]["prompt"] == "third"
+        assert store.execution_snapshot(pid, gid)[1].selected.prompt == "execution independent"

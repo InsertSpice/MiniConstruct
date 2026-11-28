@@ -41,11 +41,14 @@ class SavedPromptWrite(StrictModel):
     authoring_path: Literal["one_shot", "story"] | None = Field(default=None, alias="authoringPath")
     saved_prompt_id: UUID | None = Field(default=None, alias="savedPromptId")
     save_as_new: bool = Field(default=False, alias="saveAsNew", strict=True)
+    expected_sha256: str | None = Field(default=None, alias="expectedSha256", pattern=r"^[0-9a-f]{64}$")
 
     @model_validator(mode="after")
     def explicit_operation(self):
         if self.save_as_new and self.saved_prompt_id is not None:
             raise ValueError("Save As New cannot specify an update target")
+        if (self.saved_prompt_id is None) != (self.expected_sha256 is None):
+            raise ValueError("Updates require expectedSha256; new saves must not specify it")
         return self
 
 

@@ -297,14 +297,25 @@ class ValidationRequest(BaseModel):
     execution_routing: GenerationRouting = Field(default_factory=GenerationRouting, alias="executionRouting")
     filesystem_project_id: str | None = Field(default=None, alias="filesystemProjectId", max_length=128)
     generation_id: str | None = Field(default=None, alias="generationId", max_length=128)
+    authoring_path: Literal["one_shot", "story"] = Field(default="one_shot", alias="authoringPath")
     prompt: str
     mode: H3Mode
     duration_seconds: float = Field(alias="durationSeconds", ge=4, le=15)
     shots: int | None = Field(default=None, gt=0, strict=True)
     assets: list[ReferenceAsset] = Field(default_factory=list)
+    subjects: list[SubjectRecord] = Field(default_factory=list)
     dialogue: str = ""
     dialogue_language: DialogueLanguage = Field(default=DialogueLanguage.AS_WRITTEN, alias="dialogueLanguage")
     dialogue_resolution: DialogueResolution | None = Field(default=None, alias="dialogueResolution")
+
+    @field_validator("subjects")
+    @classmethod
+    def unique_subject_registry(cls, subjects: list[SubjectRecord]) -> list[SubjectRecord]:
+        if len({subject.id for subject in subjects}) != len(subjects):
+            raise ValueError("subject IDs must be unique")
+        if len({subject.number for subject in subjects}) != len(subjects):
+            raise ValueError("subject numbers must be unique")
+        return subjects
 
 
 class ReferenceManifestAsset(BaseModel):
@@ -358,6 +369,10 @@ class GeneratedVariation(BaseModel):
     prompt: str
     validation: ValidationResult
     warnings: list[str] = Field(default_factory=list)
+
+
+class RepairResult(GeneratedVariation):
+    repair_status: Literal["unchanged", "repaired", "unresolved"] = Field(alias="repairStatus")
 
 
 class GenerationResponse(BaseModel):

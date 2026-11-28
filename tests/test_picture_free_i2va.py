@@ -357,11 +357,16 @@ async def test_production_generation_uses_mock_provider_and_revalidates_acceptan
 
 def test_story_native_only_preserves_scene_camera_and_exact_dialogue(env, workspace_factory, image_asset_factory):
     store, config, _ = env
-    first, _, _ = initial(env, workspace_factory, image_asset_factory)
+    first, _, receipt = initial(env, workspace_factory, image_asset_factory)
     profile = config.save("profiles", successor_draft())
     second = successor(env, first, workspace_factory, profile)
     second = store.save_project(second.project_id, second.workspace.model_copy(update={"dialogue": "Ride on!"}))
     request = resolve_narrative_request(request_for(second).model_copy(update={"authoring_path": "story"}), store)
+    assert request.effective_workspace._native_i2va
+    assert request.reference_map == [] and request.effective_workspace.assets == []
+    assert request._visual_handoff.identity["sourceId"] == str(receipt.continuation_execution_id)
+    assert request.story_context["currentGeneration"]["generationId"] == second.active_generation_id
+    revalidate_native_authoring(request, store)
     assembled = assemble_prompt(request.prompt_workspace, False, request.narrative_subjects,
                                 request.continuity_context, request.story_context)
     for text in ("The cyclist continues across", "Track the ongoing movement", "Ride on!"):
@@ -465,3 +470,90 @@ def test_model_dependency_identity_handles_shared_adapters_without_relying_on_no
     assert state_identity(graph, data.native_continuation) != original
     graph["adapter"]["inputs"]["model"] = ["adapter", 0]
     assert state_identity(graph, data.native_continuation) is None
+
+
+async def test_native_revalidation_after_inference_stays_responsive_and_rejects_revocation(
+    env, workspace_factory, image_asset_factory, monkeypatch,
+):
+    import asyncio
+    import threading
+
+    import httpx
+
+    from miniconstruct.app import app
+    from test_handoff_async import Gate
+
+    store, config, _ = env
+    first, _, receipt = initial(env, workspace_factory, image_asset_factory)
+    profile = config.save("profiles", successor_draft())
+    second = successor(env, first, workspace_factory, profile)
+    gate = Gate()
+    loop_thread = threading.get_ident()
+    passed_provider = False
+    original_handoff = type(store).visual_handoff
+
+    class Provider:
+        def __init__(self, settings): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def generate(self, messages):
+            nonlocal passed_provider
+            passed_provider = True
+            return VALID_BASE
+
+    def handoff(*args, **kwargs):
+        if not passed_provider:
+            return original_handoff(*args, **kwargs)
+        assert threading.get_ident() != loop_thread
+        return gate.wrap(original_handoff)(*args, **kwargs)
+
+    monkeypatch.setattr("miniconstruct.project_store.default_projects_root", lambda: store.root)
+    monkeypatch.setattr(type(store), "visual_handoff", handoff)
+    pending = asyncio.create_task(generate_workspace_prompts(request_for(second), client_factory=Provider))
+    try:
+        await asyncio.wait_for(gate.entered.wait(), 10)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+            assert (await asyncio.wait_for(http.get("/api/health"), 10)).status_code == 200
+        assert passed_provider and not pending.done()
+        await asyncio.to_thread(store.decide_continuation, first.project_id, first.active_generation_id,
+                                receipt.continuation_execution_id, ContinuationDecision(status="unavailable"))
+    finally:
+        gate.release.set()
+        with pytest.raises(ProjectStoreError, match="unavailable"):
+            await asyncio.wait_for(pending, 10)
+    assert not gate.timed_out
+
+
+def test_batch_f_native_only_i2va_preserves_authoring_checks_in_audit_and_preview(
+    env, workspace_factory, image_asset_factory, monkeypatch,
+):
+    from fastapi.testclient import TestClient
+    from miniconstruct.api import routes
+    from miniconstruct.app import app
+
+    async def forbidden(*_, **__):
+        pytest.fail("Instructions must not call the dialogue resolver")
+    monkeypatch.setattr(routes, "resolve_dialogue", forbidden)
+    store, config, _ = env
+    first, _, receipt = initial(env, workspace_factory, image_asset_factory)
+    second = successor(env, first, workspace_factory, config.save("profiles", successor_draft()))
+    req = request_for(second)
+    preview = req.model_dump(mode="json", by_alias=True)
+    audit = {"filesystemProjectId": second.project_id, "generationId": second.active_generation_id,
+             "mode": "I2VA", "durationSeconds": 8}
+    workspace = resolve_narrative_request(req, store).prompt_workspace
+    assert workspace._native_i2va
+    with TestClient(app) as client:
+        for prompt in (VALID_BASE, I2VA_PROMPT):
+            response = client.post("/api/validate", json={**audit, "prompt": prompt})
+            assert response.status_code == 200, response.text
+            assert response.json() == validate_workspace_prompt(prompt, workspace).model_dump()
+            assert response.json()["valid"] is (prompt == VALID_BASE)
+        before = client.post("/api/assemble", json=preview)
+        assert before.status_code == 200, before.text
+        assert "there is no new first-frame Picture" in before.json()["instructions"]
+        store.decide_continuation(first.project_id, first.active_generation_id, receipt.continuation_execution_id,
+                                  ContinuationDecision(status="unavailable"))
+        rejected = client.post("/api/assemble", json=preview)
+        assert rejected.status_code == 400, rejected.text
+        assert "Native H3 continuation unavailable" in rejected.text

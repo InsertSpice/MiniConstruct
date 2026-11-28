@@ -222,6 +222,104 @@ def test_g1_save_only_send_pending_then_explicit_confirmation(env):
     assert store.continuation_status(first.project_id, first.active_generation_id)["acceptedId"] == record.id
 
 
+def test_clear_between_native_send_writes_preserves_renderer_acceptance(env, monkeypatch):
+    from miniconstruct.api import execution_routes
+
+    store, config, profile, connection, project = env
+    project_id, generation_id = project.project_id, project.active_generation_id
+    choose(store, project)
+    prior, _ = send(env)
+    confirm(env, project, prior)
+    assert store.continuation_status(project_id, generation_id)["acceptedId"] == prior.continuation_execution_id
+
+    calls, cleared = [], []
+    record_continuation = store.record_continuation
+
+    def clear_before_native_recording(project_id, generation_id, prepared, submission, *args):
+        assert store.render_submission(project_id, generation_id, submission.id).comfy_prompt_id == submission.comfy_prompt_id
+        before = store.load_project(project_id)
+        cleared.append(store.clear_generated_state(project_id, before.project_fingerprint))
+        return record_continuation(project_id, generation_id, prepared, submission, *args)
+
+    monkeypatch.setattr(store, "record_continuation", clear_before_native_recording)
+    monkeypatch.setattr(execution_routes, "send_generation", lambda body:
+        send_generation(body, store=store, config=config, transport=recorder(calls)))
+    response = TestClient(app).post("/api/execution/send", json={
+        "projectId": project_id, "generationId": generation_id,
+        "profileId": str(profile.id), "connectionId": str(connection.id),
+    })
+
+    assert [call.url.path for call in calls] == ["/prompt"]
+    assert len(cleared) == 1
+    assert response.status_code == 200, response.text
+    receipt = response.json()
+    assert receipt["submitted"] is True
+    assert receipt["promptId"] == json.loads(calls[0].content)["prompt_id"]
+    assert receipt["queueNumber"] == 7
+    assert "ComfyUI accepted" in receipt["provenanceWarning"] and "unavailable" in receipt["provenanceWarning"]
+    for field in ("renderSubmissionId", "continuationExecutionId", "projectFingerprint",
+                  "projectEditFingerprint", "projectUpdatedAt"):
+        assert receipt.get(field) is None
+    current = store.load_project(project_id)
+    assert current.project_fingerprint == cleared[0].project_fingerprint
+    assert current.outputs["renderSubmissions"] == current.outputs["takes"] == []
+    assert current.outputs["selectedTakeId"] is None
+    status = store.continuation_status(project_id, generation_id)
+    assert status["acceptedId"] is None and status["executions"] == []
+
+
+@pytest.mark.parametrize("can_confirm_submission", [True, False])
+def test_native_sidecar_write_failure_still_returns_accepted_prompt(env, monkeypatch, can_confirm_submission):
+    from miniconstruct.api import execution_routes
+
+    store, config, profile, connection, project = env
+    project_id, generation_id = project.project_id, project.active_generation_id
+    choose(store, project)
+    calls = []
+
+    def fail_sidecar(directory, state):
+        record = state.continuation_executions[-1]
+        assert store.render_submission(project_id, generation_id, record.render_submission_id)
+        if not can_confirm_submission:
+            def fail_read(*args):
+                raise OSError("private read error")
+            patch.setattr(store, "generation_outputs", fail_read)
+        raise OSError("private sidecar write error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_write_execution_state", fail_sidecar)
+        patch.setattr(execution_routes, "send_generation", lambda body:
+            send_generation(body, store=store, config=config, transport=recorder(calls)))
+        response = TestClient(app).post("/api/execution/send", json={
+            "projectId": project_id, "generationId": generation_id,
+            "profileId": str(profile.id), "connectionId": str(connection.id),
+        })
+
+    assert [call.url.path for call in calls] == ["/prompt"]
+    assert response.status_code == 200, response.text
+    receipt = response.json()
+    assert receipt["submitted"] is True
+    assert receipt["promptId"] == json.loads(calls[0].content)["prompt_id"]
+    assert receipt["queueNumber"] == 7
+    assert (receipt["connectionId"], receipt["profileId"]) == (str(connection.id), str(profile.id))
+    assert receipt["continuationExecutionId"] is None
+    outputs = store.generation_outputs(project_id, generation_id)
+    [submission] = outputs["renderSubmissions"]
+    assert submission["comfyPromptId"] == receipt["promptId"]
+    revision_fields = ("projectFingerprint", "projectEditFingerprint", "projectUpdatedAt")
+    warning = receipt["provenanceWarning"]
+    assert "ComfyUI accepted" in warning and "private" not in warning
+    if can_confirm_submission:
+        assert receipt["renderSubmissionId"] == submission["id"]
+        assert all(receipt[key] == outputs[key] for key in revision_fields)
+        assert "RenderSubmission is available" in warning and "native continuation" in warning
+    else:
+        assert all(receipt[key] is None for key in ("renderSubmissionId", *revision_fields))
+        assert "unavailable" in warning
+    status = store.continuation_status(project_id, generation_id)
+    assert status["acceptedId"] is None and status["executions"] == []
+
+
 def test_continuation_status_api_projects_exact_renderer_submission(env):
     store, _, profile, _, first = env
     choose(store, first)

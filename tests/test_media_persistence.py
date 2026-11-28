@@ -201,24 +201,31 @@ def test_upload_size_and_disconnect_cleanup(store, kind, monkeypatch):
 
 def test_binary_api_create_reopen(store, kind, workspace_factory, monkeypatch):
     monkeypatch.setenv("MINICONSTRUCT_PROJECTS_ROOT", str(store.root))
+    # The frontend sends the resolved MIME as the header of the original binary body.
+    mime_type = {"video": "video/mp4", "audio": "audio/wav"}[kind]
     with TestClient(app) as client:
         response = client.post(f"/api/media/{kind}", content=media_bytes(kind),
-            headers={"content-type": f"{kind}/test"})
+            headers={"content-type": mime_type})
         assert response.status_code == 200
         descriptor = response.json()
         assert descriptor["sha256"] == hashlib.sha256(media_bytes(kind)).hexdigest()
-        a = {"id": "a", "kind": kind, "filename": "../../display.file", "mimeType": f"{kind}/test",
+        a = {"id": "a", "kind": kind, "filename": "../../display.file", "mimeType": mime_type,
             "role": f"general_{kind}", "mediaPayload": descriptor}
         w = workspace_factory(mode="Ref2VA", assets=[a])
         created = client.post("/api/projects", json={"workspace": w.model_dump(mode="json", by_alias=True)})
         assert created.status_code == 201, created.text
         loaded = client.get(f"/api/projects/{created.json()['id']}")
-        payload = loaded.json()["workspace"]["assets"][0]["mediaPayload"]
+        reloaded = loaded.json()["workspace"]["assets"][0]
+        assert reloaded["mimeType"] == mime_type
+        assert reloaded["filename"] == a["filename"]
+        payload = reloaded["mediaPayload"]
         assert payload["sha256"] == descriptor["sha256"] and payload["uploadId"] is None
         assert str(store.root) not in loaded.text and "base64" not in loaded.text
-        assert client.post(f"/api/media/{kind}", content=b"", headers={"content-type": f"{kind}/test"}).status_code == 400
-        assert client.post(f"/api/media/{kind}", content=b"x", headers={"content-type": "image/png"}).status_code == 400
-        assert client.post(f"/api/media/{kind}", content=b"x", headers={"content-length": str(1024**3), "content-type": f"{kind}/test"}).status_code == 413
+        assert client.post(f"/api/media/{kind}", content=b"", headers={"content-type": mime_type}).status_code == 400
+        for invalid_mime in ("image/png", "application/octet-stream", {"video": "audio/mpeg", "audio": "video/mp4"}[kind]):
+            assert client.post(f"/api/media/{kind}", content=b"x", headers={"content-type": invalid_mime}).status_code == 400
+        assert client.post("/api/media/image", content=b"x", headers={"content-type": "image/png"}).status_code == 400
+        assert client.post(f"/api/media/{kind}", content=b"x", headers={"content-length": str(1024**3), "content-type": mime_type}).status_code == 413
 
 @pytest.mark.parametrize("pictures,kinds", [(2, []), (1, ["video"]), (1, ["audio", "video"])])
 def test_same_profile_present_and_optional_av_capacity(store, workspace_factory, image_asset_factory, tmp_path, pictures, kinds):

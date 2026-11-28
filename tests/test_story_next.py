@@ -29,6 +29,7 @@ def memory():
 
 class OfflineNextClient:
     """No HTTP implementation; used by production service and production benchmark."""
+    benchmark_offline_stub = True
     def __init__(self, transform=None):
         self.calls = []
         self.transform = transform

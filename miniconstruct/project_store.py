@@ -13,6 +13,7 @@ import shutil
 import uuid
 import time
 from functools import wraps
+from starlette.concurrency import run_in_threadpool
 from contextlib import contextmanager, ExitStack
 from threading import RLock
 from typing import Any, Literal
@@ -34,10 +35,16 @@ from miniconstruct.models.story_planning_style import StoryPlanningStyle
 from miniconstruct.dialogue_language import identity_dialogue_resolution
 from miniconstruct.models.takes import Take, RenderSubmission
 from miniconstruct.take_store import TakeStoreMixin
+from miniconstruct.temporary_media import (
+    TemporaryMediaSource, UploadDirectory, active_token, matches_payload, valid_token,
+)
 from miniconstruct.observation_store import ObservationStoreMixin
 from miniconstruct.visual_handoff import VisualHandoffStoreMixin
 from miniconstruct.native_continuation import NativeContinuationStoreMixin
 from miniconstruct.models.observations import TakeObservation, observation_projection
+
+
+_PendingBlob = tuple[Path, bytes | Path | TemporaryMediaSource]
 
 
 PROJECT_SCHEMA_VERSION = 17
@@ -65,6 +72,14 @@ class ProjectStoreError(Exception):
     """Base error for filesystem project storage failures."""
 
 
+class SavedPromptConflictError(ProjectStoreError):
+    """The saved prompt no longer has the content the editor loaded."""
+
+
+class ReferenceRecoveryError(ProjectStoreError):
+    """A bounded persistence diagnostic after reference publication failed."""
+
+
 class ProjectNotFoundError(ProjectStoreError):
     pass
 
@@ -85,6 +100,10 @@ class MalformedProjectError(ProjectStoreError):
 
 class AssetPayloadError(ProjectStoreError):
     pass
+
+
+class RenderSubmissionNotFoundError(AssetPayloadError):
+    """The requested RenderSubmission no longer belongs to its Generation."""
 
 
 class GenerationNotFoundError(ProjectStoreError):
@@ -808,38 +827,52 @@ class ProjectStore(NativeContinuationStoreMixin, VisualHandoffStoreMixin, Observ
         """Stream browser bytes to temporary backend authority, before Project save."""
         if kind not in self.MEDIA_LIMITS or not mime_type.startswith(f"{kind}/") or len(mime_type) > 128:
             raise AssetPayloadError("Choose an Audio/Video file with a matching media MIME type.")
-        self._ensure_root()
-        uploads = self.root / ".media-uploads"
-        if uploads.is_symlink():
-            raise AssetPayloadError("Invalid media staging directory")
-        uploads.mkdir(exist_ok=True)
-        # Unsaved uploads are temporary, never cross-Project canonical storage.
-        cutoff = time.time() - 24 * 60 * 60
-        for item in uploads.iterdir():
-            if item.is_file() and not item.is_symlink() and item.stat().st_mtime < cutoff:
-                item.unlink(missing_ok=True)
-        token = uuid.uuid4().hex
-        path = uploads / token
-        digest, size = hashlib.sha256(), 0
         try:
-            with path.open("xb") as stream:
-                async for chunk in chunks:
-                    size += len(chunk)
-                    if size > self.MEDIA_LIMITS[kind]:
-                        raise AssetPayloadError(f"{kind.title()} file exceeds {self.MEDIA_LIMITS[kind] // (1024 * 1024)} MiB limit.")
-                    stream.write(chunk)
-                    digest.update(chunk)
-                stream.flush()
-                os.fsync(stream.fileno())
-            if not size:
-                raise AssetPayloadError("The selected media file is empty.")
-            self._atomic_write(uploads / f"{token}.json", json.dumps({"kind": kind, "mimeType": mime_type,
-                "sha256": digest.hexdigest(), "byteLength": size}).encode())
-            return MediaPayload(sha256=digest.hexdigest(), byteLength=size, uploadId=token)
-        except BaseException:
-            path.unlink(missing_ok=True)
-            (uploads / f"{token}.json").unlink(missing_ok=True)
-            raise
+            # Directory preparation and the full expiry scan can hash many large
+            # files; keep the complete synchronous sweep off the ASGI event loop.
+            uploads = await run_in_threadpool(self._prepare_media_staging)
+            # If cancellation arrived while the worker finished, do not allocate
+            # a token or begin streaming a new upload.
+            import asyncio
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise asyncio.CancelledError
+            with active_token() as token:
+                owned = {}
+                digest, size = hashlib.sha256(), 0
+                try:
+                    uploads.require_absent(f"{token}.json")
+                    with uploads.create(token, owned) as stream:
+                        async for chunk in chunks:
+                            # Recheck on both sides of async body iteration: no
+                            # bytes to an entry displaced while waiting for data.
+                            uploads.check_handle(token, stream)
+                            size += len(chunk)
+                            if size > self.MEDIA_LIMITS[kind]:
+                                raise AssetPayloadError(f"{kind.title()} file exceeds {self.MEDIA_LIMITS[kind] // (1024 * 1024)} MiB limit.")
+                            stream.write(chunk)
+                            digest.update(chunk)
+                        uploads.check_handle(token, stream)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    if not size:
+                        raise AssetPayloadError("The selected media file is empty.")
+                    if not os.path.samestat(owned[token], uploads.entry(token)):
+                        raise OSError("Media staging payload changed before publication")
+                    metadata = {"kind": kind, "mimeType": mime_type, "sha256": digest.hexdigest(), "byteLength": size}
+                    uploads.publish(f"{token}.json", json.dumps(metadata).encode("utf-8"), owned)
+                    return MediaPayload(sha256=metadata["sha256"], byteLength=size, uploadId=token)
+                except BaseException:
+                    uploads.discard_owned(owned)
+                    raise
+        except (OSError, ValueError) as exc:
+            raise AssetPayloadError("Media staging directory unavailable or unsafe.") from exc
+
+    def _prepare_media_staging(self) -> UploadDirectory:
+        self._ensure_root()
+        uploads = UploadDirectory(self.root, create=True)
+        uploads.expire(self.MEDIA_LIMITS)
+        return uploads
 
     @staticmethod
     def _verify_media(path: Path, digest: str, size: int) -> None:
@@ -850,7 +883,7 @@ class ProjectStore(NativeContinuationStoreMixin, VisualHandoffStoreMixin, Observ
         if actual != digest:
             raise AssetPayloadError("Media file payload content verification failed - reattach the file.")
 
-    def _media_source_identity(self, reference: MediaPayload, kind: str, mime_type: str) -> Path:
+    def _media_source_identity(self, reference: MediaPayload, kind: str, mime_type: str) -> Path | TemporaryMediaSource:
         """Locate server-owned identity. Publication must verify the copy stream."""
         if reference.byte_length > self.MEDIA_LIMITS[kind]:
             raise AssetPayloadError("Media file exceeds the supported size limit.")
@@ -864,18 +897,22 @@ class ProjectStore(NativeContinuationStoreMixin, VisualHandoffStoreMixin, Observ
             if entry is None:
                 raise AssetPayloadError("Media file payload unavailable - reattach the file.")
             path = self._safe_project_relative_path(directory, entry.path)
-        elif reference.upload_id:
-            uploads = self.root / ".media-uploads"
-            path = uploads / reference.upload_id
-            metadata = uploads / f"{reference.upload_id}.json"
-            if uploads.is_symlink() or metadata.is_symlink():
+        elif reference.upload_id is not None:
+            token = reference.upload_id
+            if not valid_token(token):
                 raise AssetPayloadError("Invalid media upload authority")
             try:
-                record = json.loads(metadata.read_text())
-            except (OSError, ValueError) as exc:
+                uploads = UploadDirectory(self.root)
+                metadata = f"{token}.json"
+                record = uploads.record(metadata, uploads.entry(metadata), self.MEDIA_LIMITS)
+                identity = uploads.entry(token)
+            except (OSError, ValueError, RuntimeError) as exc:
                 raise AssetPayloadError("Media upload unavailable - reattach the file.") from exc
             if record != {"kind": kind, "mimeType": mime_type, "sha256": reference.sha256, "byteLength": reference.byte_length}:
                 raise AssetPayloadError("Media upload identity mismatch")
+            if identity.st_size != reference.byte_length:
+                raise AssetPayloadError("Media file payload unavailable - reattach the file.")
+            return TemporaryMediaSource(uploads, token, identity)
         else:
             raise AssetPayloadError("Media file payload unavailable - reattach the file.")
         if path.is_symlink() or not path.is_file() or path.stat().st_size != reference.byte_length:
@@ -935,48 +972,67 @@ class ProjectStore(NativeContinuationStoreMixin, VisualHandoffStoreMixin, Observ
         return path, entry.mime_type, size
 
     @staticmethod
-    def _copy_media(source: Path, destination: Path, *, digest: str, size: int | None = None) -> None:
+    def _copy_media(source: Path | TemporaryMediaSource, destination: Path, *, digest: str,
+                    size: int | None = None) -> None:
         """Bounded memory and atomic publication, with harmless orphan retention."""
         destination.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            if source.is_symlink() or not source.is_file():
-                raise AssetPayloadError("Media file payload unavailable - reattach the file.")
-            source_size = source.stat().st_size
-        except OSError as exc:
-            raise AssetPayloadError("Media source payload could not be read - reattach the file.") from exc
-        expected_size = source_size if size is None else size
-        if source_size != expected_size:
-            raise AssetPayloadError("Media file payload length verification failed - reattach the file.")
-        if destination.exists():
-            if source != destination:
-                ProjectStore._verify_media(source, digest, expected_size)
-            ProjectStore._verify_media(destination, digest, expected_size)
-            return
-        temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
-        try:
-            try:
-                incoming = source.open("rb")
-            except OSError as exc:
-                raise AssetPayloadError("Media source payload could not be read - reattach the file.") from exc
-            with incoming, temporary.open("xb") as outgoing:
-                copied, content = 0, hashlib.sha256()
-                while True:
+        with ExitStack() as stack:
+            if isinstance(source, TemporaryMediaSource):
+                try:
+                    incoming = stack.enter_context(source.open())
+                    source_size = os.fstat(incoming.fileno()).st_size
+                except (OSError, ValueError, RuntimeError) as exc:
+                    raise AssetPayloadError("Media upload unavailable - reattach the file.") from exc
+            else:
+                try:
+                    if source.is_symlink() or not source.is_file():
+                        raise AssetPayloadError("Media file payload unavailable - reattach the file.")
+                    source_size = source.stat().st_size
+                except OSError as exc:
+                    raise AssetPayloadError("Media source payload could not be read - reattach the file.") from exc
+            expected_size = source_size if size is None else size
+            if source_size != expected_size:
+                raise AssetPayloadError("Media file payload length verification failed - reattach the file.")
+            if destination.exists():
+                if isinstance(source, TemporaryMediaSource):
                     try:
-                        chunk = incoming.read(1024 * 1024)
+                        verified = matches_payload(incoming, digest, expected_size)
                     except OSError as exc:
-                        raise AssetPayloadError("Media source payload could not be read - reattach the file.") from exc
-                    if not chunk:
-                        break
-                    outgoing.write(chunk)
-                    content.update(chunk)
-                    copied += len(chunk)
-                if copied != expected_size or content.hexdigest() != digest:
-                    raise AssetPayloadError("Media copy content verification failed - reattach the file.")
-                outgoing.flush()
-                os.fsync(outgoing.fileno())
-            os.replace(temporary, destination)
-        finally:
-            temporary.unlink(missing_ok=True)
+                        raise AssetPayloadError("Media upload unavailable - reattach the file.") from exc
+                    if not verified:
+                        raise AssetPayloadError("Media file payload content verification failed - reattach the file.")
+                elif source != destination:
+                    ProjectStore._verify_media(source, digest, expected_size)
+                ProjectStore._verify_media(destination, digest, expected_size)
+                return
+            if isinstance(source, Path):
+                try:
+                    incoming = stack.enter_context(source.open("rb"))
+                except OSError as exc:
+                    raise AssetPayloadError("Media source payload could not be read - reattach the file.") from exc
+            temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                with temporary.open("xb") as outgoing:
+                    copied, content = 0, hashlib.sha256()
+                    while True:
+                        try:
+                            chunk = incoming.read(1024 * 1024)
+                        except OSError as exc:
+                            raise AssetPayloadError("Media source payload could not be read - reattach the file.") from exc
+                        if not chunk:
+                            break
+                        copied += len(chunk)
+                        if copied > expected_size:
+                            raise AssetPayloadError("Media copy content verification failed - reattach the file.")
+                        outgoing.write(chunk)
+                        content.update(chunk)
+                    if copied != expected_size or content.hexdigest() != digest:
+                        raise AssetPayloadError("Media copy content verification failed - reattach the file.")
+                    outgoing.flush()
+                    os.fsync(outgoing.fileno())
+                os.replace(temporary, destination)
+            finally:
+                temporary.unlink(missing_ok=True)
 
     # Instance seams used by benchmark-only stores. Production callers retain
     # the normal UUID and wall-clock implementations without supplying hooks.
@@ -996,20 +1052,29 @@ class ProjectStore(NativeContinuationStoreMixin, VisualHandoffStoreMixin, Observ
             return (previous_time + timedelta(milliseconds=1)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
         return proposed
 
-    def _read_execution_state(self, directory: Path):
+    def _execution_state_snapshot(self, directory: Path):
         from miniconstruct.execution_state import ProjectExecutionState
         path = directory / "execution-state.json"
         if path.is_symlink():
             raise MalformedProjectError("Execution sidecar symlinks are not supported")
         try:
-            return ProjectExecutionState.model_validate_json(path.read_bytes())
+            content = path.read_bytes()
+            return ProjectExecutionState.model_validate_json(content), content
         except FileNotFoundError:
-            return ProjectExecutionState()
+            return ProjectExecutionState(), None
         except (OSError, ValueError) as exc:
             raise MalformedProjectError("Project execution state could not be read; existing file preserved") from exc
 
+    def _read_execution_state(self, directory: Path):
+        state, _ = self._execution_state_snapshot(directory)
+        return state
+
+    @staticmethod
+    def _execution_state_content(state):
+        return state.model_dump_json(by_alias=True, indent=2).encode("utf-8")
+
     def _write_execution_state(self, directory: Path, state):
-        self._atomic_write(directory / "execution-state.json", state.model_dump_json(by_alias=True, indent=2).encode("utf-8"))
+        self._atomic_write(directory / "execution-state.json", self._execution_state_content(state))
 
     @_project_transaction
     def saved_prompt_status(self, project_id: str, generation_id: str):
@@ -1041,6 +1106,8 @@ class ProjectStore(NativeContinuationStoreMixin, VisualHandoffStoreMixin, Observ
             existing = next((item for item in collection.prompts if item.id == request.saved_prompt_id), None)
             if existing is None:
                 raise ProjectStoreError("Saved H3 prompt does not belong to this Generation")
+            if existing.sha256 != request.expected_sha256:
+                raise SavedPromptConflictError("This saved prompt changed since it was loaded. Reload it or use Save As New.")
             # Update the canonical record under the existing Project transaction.
             # savedAt means last saved; append order and stable numbering do not change.
             existing.prompt = request.prompt
@@ -1094,14 +1161,37 @@ class ProjectStore(NativeContinuationStoreMixin, VisualHandoffStoreMixin, Observ
         self._write_execution_state(directory, state)
         return self.saved_prompt_status(project_id, generation_id)
 
-    @_project_transaction
-    def _invalidate_reference_execution(self, directory, generation_id, asset_ids):
-        sidecar = self._read_execution_state(directory)
+    @contextmanager
+    def _reference_publication(self, directory, previous_fingerprint, generation_id, asset_ids):
+        # Both callers hold the canonical Project lock through recovery. Keep
+        # receipt construction outside this boundary once publication returns.
+        sidecar, original = self._execution_state_snapshot(directory)
         sidecar.selections.pop(generation_id, None)
         routing = sidecar.routing.get(generation_id)
         if routing:
             routing.assets = {key: value for key, value in routing.assets.items() if key in asset_ids}
-        self._write_execution_state(directory, sidecar)
+        try:
+            self._write_execution_state(directory, sidecar)
+            yield
+        except (OSError, ProjectStoreError, ValueError):
+            try:
+                committed = self._manifest_fingerprint(self._read_manifest(directory))
+            except (OSError, ProjectStoreError, ValueError) as exc:
+                raise ReferenceRecoveryError("Could not verify Project publication during reference recovery") from exc
+            if committed == previous_fingerprint:
+                path = directory / "execution-state.json"
+                try:
+                    _, content = self._execution_state_snapshot(directory)
+                    if content != original:
+                        if content != self._execution_state_content(sidecar):
+                            raise ReferenceRecoveryError("Execution state changed during reference recovery")
+                        if original is None:
+                            path.unlink()
+                        else:
+                            self._atomic_write(path, original)
+                except (OSError, MalformedProjectError) as exc:
+                    raise ReferenceRecoveryError("Could not restore execution state after the failed reference edit") from exc
+            raise
 
     @staticmethod
     def _reference_authority(generation):
@@ -1162,10 +1252,9 @@ class ProjectStore(NativeContinuationStoreMixin, VisualHandoffStoreMixin, Observ
             generation.updated_at = self._now()
             self._validate_generation_asset_mapping(generation)
             self._cast_for_write(existing, generations)
-            # Clear active authority before publishing; a sidecar failure cannot
-            # leave a new manifest executing a selection built for old labels.
-            self._invalidate_reference_execution(directory, generation.generation_id, {asset.id for asset in workspace.assets})
-            self._commit_sequence(directory, existing, generations, active_id, pending_blobs=blobs, hydrate_result=False)
+            with self._reference_publication(directory, self._manifest_fingerprint(existing),
+                                             generation.generation_id, {asset.id for asset in workspace.assets}):
+                self._commit_sequence(directory, existing, generations, active_id, pending_blobs=blobs, hydrate_result=False)
             existing = self._read_manifest(directory)
         # Same locked operation and retained immutable identities. New/replaced
         # entries have no result in this local map and are verified normally.
@@ -1470,6 +1559,10 @@ class ProjectStore(NativeContinuationStoreMixin, VisualHandoffStoreMixin, Observ
             raise UnsupportedProjectSchemaError(
                 f"Unsupported project schema version {version!r}; supported versions are 1 through 17"
             )
+        try:
+            self._validate_legacy_pruning_inputs(raw, version)
+        except (TypeError, ValueError, AttributeError) as exc:
+            raise MalformedProjectError(f"Malformed project.json in {directory.name}") from exc
         # Compatibility readers remain strict about their own frozen shapes.
         # A v11 file manually labelled as an older version must not turn this
         # new optional authority into an incompatibility or invent a value.
@@ -1569,6 +1662,67 @@ class ProjectStore(NativeContinuationStoreMixin, VisualHandoffStoreMixin, Observ
                 self._merge_generation_subjects(subjects, next_number, manifest.sequence.generations,
                                                 allow_new=False)
         return manifest
+
+    @staticmethod
+    def _validate_legacy_pruning_inputs(raw: dict[str, Any], version: int) -> None:
+        """Check nested values before legacy adapters prune fields they do not own.
+
+        These checks are deliberately limited to the compatibility boundary:
+        required nested collections and values that an older adapter would
+        otherwise discard without allowing the selected model to validate them.
+        """
+        if version < 11 and "storyCreativeDirection" in raw:
+            StoryCreativeDirection.model_validate(raw["storyCreativeDirection"])
+        if version < 17 and "storyPlanningStyle" in raw:
+            StoryPlanningStyle.model_validate(raw["storyPlanningStyle"])
+        if version == 1:
+            return
+        sequence = raw.get("sequence")
+        if not isinstance(sequence, dict):
+            raise ValueError("sequence must be an object")
+        generations = sequence.get("generations")
+        if not isinstance(generations, list) or any(not isinstance(item, dict) for item in generations):
+            raise ValueError("sequence.generations must be an array of objects")
+
+        subjects = sequence.get("subjects")
+        if "subjects" in sequence and (
+            not isinstance(subjects, list) or any(not isinstance(item, dict) for item in subjects)
+        ):
+            raise ValueError("sequence.subjects must be an array of objects")
+        if version < 12:
+            if "dialogueLanguage" in sequence:
+                DialogueLanguage(sequence["dialogueLanguage"])
+            if isinstance(subjects, list):
+                for subject in subjects:
+                    if "characterProfile" in subject:
+                        CharacterProfile.model_validate(subject["characterProfile"])
+
+        for generation in generations:
+            planning = generation.get("planning")
+            if "planning" in generation and not isinstance(planning, dict):
+                raise ValueError("Generation planning must be an object")
+            if version < 15 and isinstance(planning, dict) and "visualHandoff" in planning:
+                from miniconstruct.models.visual_handoff import VisualHandoffPolicy
+                VisualHandoffPolicy.model_validate(planning["visualHandoff"])
+            if version < 16 and isinstance(planning, dict) and "scenePlan" in planning:
+                if not isinstance(planning["scenePlan"], str):
+                    raise ValueError("scenePlan must be a string")
+            if version < 14 and "takeObservations" in generation:
+                observations = generation["takeObservations"]
+                if not isinstance(observations, list) or any(not isinstance(item, dict) for item in observations):
+                    raise ValueError("takeObservations must be an array of objects")
+                for observation in observations:
+                    TakeObservation.model_validate(observation)
+            if version < 13:
+                for key, model in (("takes", Take), ("renderSubmissions", RenderSubmission)):
+                    if key in generation:
+                        entries = generation[key]
+                        if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
+                            raise ValueError(f"{key} must be an array of objects")
+                        for entry in entries:
+                            model.model_validate(entry)
+                if "selectedTakeId" in generation and generation["selectedTakeId"] is not None:
+                    uuid.UUID(generation["selectedTakeId"])
 
     @staticmethod
     def _generations(manifest: ProjectManifestAny) -> tuple[list[GenerationManifest], str]:
@@ -1946,7 +2100,7 @@ class ProjectStore(NativeContinuationStoreMixin, VisualHandoffStoreMixin, Observ
         self, directory: Path, workspace: Workspace, project_id: str, name: str,
         canonical_files: list[AssetFileManifest] = (), canonical_assets: list[dict] = (),
         *, canonical_project_id: str | None = None,
-    ) -> tuple[dict[str, Any], list[AssetFileManifest], list[tuple[Path, bytes | Path]], Workspace]:
+    ) -> tuple[dict[str, Any], list[AssetFileManifest], list[_PendingBlob], Workspace]:
         normalized_workspace = workspace.model_copy(update={"project_id": project_id, "project_name": name})
         workspace_data = normalized_workspace.model_dump(mode="json", by_alias=True)
         # Project identity is authoritative at the manifest level. It is injected
@@ -1954,7 +2108,7 @@ class ProjectStore(NativeContinuationStoreMixin, VisualHandoffStoreMixin, Observ
         workspace_data.pop("projectId", None)
         workspace_data.pop("projectName", None)
         asset_files: list[AssetFileManifest] = []
-        pending_blobs: list[tuple[Path, bytes | Path]] = []
+        pending_blobs: list[_PendingBlob] = []
         canonical = {entry.asset_id: entry for entry in canonical_files}
         canonical_metadata = {asset["id"]: asset for asset in canonical_assets}
         for asset in workspace_data.get("assets", []):
@@ -2019,7 +2173,7 @@ class ProjectStore(NativeContinuationStoreMixin, VisualHandoffStoreMixin, Observ
         return workspace_data, asset_files, pending_blobs, normalized_workspace
 
     def _write_manifest(
-        self, directory: Path, manifest: ProjectManifest, pending_blobs: list[tuple[Path, bytes | Path]],
+        self, directory: Path, manifest: ProjectManifest, pending_blobs: list[_PendingBlob],
     ) -> None:
         # Revalidate nested objects at the canonical boundary as callers may have
         # edited a typed instance in memory after its original construction.
@@ -2050,7 +2204,7 @@ class ProjectStore(NativeContinuationStoreMixin, VisualHandoffStoreMixin, Observ
                        for g in manifest.sequence.generations for e in g.asset_files if e.kind != "image"}
         for payload_path, payload in pending_blobs:
             payload_path.parent.mkdir(parents=True, exist_ok=True)
-            if isinstance(payload, Path):
+            if isinstance(payload, (Path, TemporaryMediaSource)):
                 self._copy_media(payload, payload_path, digest=payload_path.stem, size=media_sizes.get(payload_path))
                 continue
             if payload_path.exists():
@@ -2940,8 +3094,10 @@ class ProjectStore(NativeContinuationStoreMixin, VisualHandoffStoreMixin, Observ
         if self._manifest_fingerprint(self._read_manifest(directory)) != base_fingerprint:
             raise StaleProjectSnapshotError("Project changed during Save; reload before saving")
         if self._reference_authority(active) != self._reference_authority(replacement):
-            self._invalidate_reference_execution(directory, active_id, {asset.id for asset in workspace.assets})
-        self._write_manifest(directory, manifest, pending_blobs)
+            with self._reference_publication(directory, base_fingerprint, active_id, {asset.id for asset in workspace.assets}):
+                self._write_manifest(directory, manifest, pending_blobs)
+        else:
+            self._write_manifest(directory, manifest, pending_blobs)
         return self._document(directory)
 
     @staticmethod
@@ -2969,7 +3125,7 @@ class ProjectStore(NativeContinuationStoreMixin, VisualHandoffStoreMixin, Observ
         active_id: str,
         *,
         name: str | None = None,
-        pending_blobs: list[tuple[Path, bytes | Path]] | None = None,
+        pending_blobs: list[_PendingBlob] | None = None,
         story_idea: str | None = None,
         story_creative_direction: StoryCreativeDirection | None = None,
         sequence_context: str | None = None,
@@ -3024,7 +3180,7 @@ class ProjectStore(NativeContinuationStoreMixin, VisualHandoffStoreMixin, Observ
     def _prepare_generation(
         self, directory: Path, existing: ProjectManifestAny,
         workspace: Workspace | None = None, *, now: str | None = None,
-    ) -> tuple[GenerationManifest, list[tuple[Path, bytes | Path]]]:
+    ) -> tuple[GenerationManifest, list[_PendingBlob]]:
         """Shared normal blank/default Generation creation, without persistence."""
         source = workspace if workspace is not None else _blank_workspace(existing.project_id, existing.name)
         workspace_data, asset_files, blobs, _ = self._externalize_workspace(
@@ -3405,8 +3561,25 @@ class ProjectStore(NativeContinuationStoreMixin, VisualHandoffStoreMixin, Observ
         id_map: dict[str, str] = {}
         new_generations: list[GenerationManifest] = []
         forked_at = _utc_now()
-        pending_blobs: list[tuple[Path, bytes | Path]] = []
+        pending_blobs: list[_PendingBlob] = []
         transferred_references = set()
+        transferred_pictures = set()
+        def copy_picture(entry):
+            source = self._safe_project_relative_path(source_directory, entry.path)
+            target = self._safe_project_relative_path(staging, entry.path)
+            identity = (source, target, self._reference_digest(entry))
+            if identity in transferred_pictures:
+                return
+            status, payload = self._reference_payload(source_directory, entry)
+            if status:
+                return
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists():
+                if target.is_symlink() or not target.is_file() or target.read_bytes() != payload:
+                    raise ProjectStoreError("content-addressed image path contains different content")
+            else:
+                self._atomic_write(target, payload)
+            transferred_pictures.add(identity)
         def copy_reference(entry):
             target = self._safe_project_relative_path(staging, entry.path)
             identity = (target, entry.content_sha256, entry.byte_length)
@@ -3438,29 +3611,15 @@ class ProjectStore(NativeContinuationStoreMixin, VisualHandoffStoreMixin, Observ
                         if entry.kind != "image":
                             copy_reference(entry)
                             continue
-                        status, payload = self._reference_payload(source_directory, entry)
-                        if status:
-                            continue
-                        pending_blobs.append((target, payload))
+                        copy_picture(entry)
                 else:
                     workspace_data = json.loads(json.dumps(source.workspace))
                     copied_assets = [entry.model_copy(deep=True) for entry in source.asset_files]
                     for asset_file in copied_assets:
-                        source_path = self._safe_project_relative_path(source_directory, asset_file.path)
-                        destination_path = self._safe_project_relative_path(staging, asset_file.path)
                         if asset_file.kind != "image":
                             copy_reference(asset_file)
                             continue
-                        status, _ = self._reference_payload(source_directory, asset_file)
-                        if status:
-                            continue
-                        destination_path.parent.mkdir(parents=True, exist_ok=True)
-                        payload = source_path.read_bytes()
-                        if destination_path.exists():
-                            if destination_path.read_bytes() != payload:
-                                raise ProjectStoreError("content-addressed image path contains different content")
-                        else:
-                            self._atomic_write(destination_path, payload)
+                        copy_picture(asset_file)
                 new_generations.append(GenerationManifest(
                     generationId=new_id,
                     createdAt=forked_at,

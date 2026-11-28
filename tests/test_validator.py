@@ -141,6 +141,63 @@ def test_shot_outside_duration():
     assert any(item.code == "shot_outside_duration" for item in result.findings)
 
 
+def test_fourteen_second_variable_length_montage():
+    prompt = VALID_BASE.replace(
+        "00:03.500, the camera cuts to the cyclist crossing.",
+        "00:00.750, the camera cuts to the cyclist crossing. "
+        "[Shot 3] At 00:09.375, a cargo bike rolls past. "
+        "[Shot 4] At 00:13.875, the cyclist stops. The shot ends at 00:14.000.",
+    )
+    assert validate_prompt(prompt, H3Mode.T2VA, 14).valid
+    result = validate_prompt(prompt.replace("14.000", "14.500"), H3Mode.T2VA, 14)
+    assert [(item.code, item.message) for item in result.findings] == [
+        ("shot_end_outside_duration", "Shot 4 ends at 00:14.500, exceeding the configured 14-second duration by 0.500 seconds.")
+    ]
+
+
+def test_montage_cut_outside_duration_reports_both_boundaries():
+    prompt = VALID_BASE.replace("00:03.500", "00:14.500").replace(
+        "cyclist crossing.", "cyclist crossing. [Shot 3] At 00:15.250, the cyclist stops.",
+    )
+    findings = validate_prompt(prompt, H3Mode.T2VA, 14).findings
+    assert [(item.code, item.message.split(",")[0]) for item in findings] == [
+        ("shot_end_outside_duration", "Shot 1 ends at 00:14.500"),
+        ("shot_outside_duration", "Shot 2 begins at 00:14.500"),
+        ("shot_end_outside_duration", "Shot 2 ends at 00:15.250"),
+        ("shot_outside_duration", "Shot 3 begins at 00:15.250"),
+    ]
+
+
+@pytest.mark.parametrize(("cut", "end", "expected"), [
+    ("00:00.000", None, "shot_time_order"),
+    ("00:14.000", None, "shot_outside_duration"),
+    ("00:60.000", None, "invalid_shot_time"),
+    ("00:04.000", "00:04.000", "shot_nonpositive_duration"),
+    ("00:04.000", "00:03.000", "shot_nonpositive_duration"),
+    ("00:04.000", "00:06.000", "shot_gap"),
+])
+def test_invalid_implicit_or_explicit_intervals(cut, end, expected):
+    prompt = VALID_BASE.replace("00:03.500", cut)
+    if end:
+        prompt = prompt.replace("cyclist crossing.", f"cyclist crossing. The shot ends at {end}.")
+    assert expected in {finding.code for finding in validate_prompt(prompt, H3Mode.T2VA, 14).findings}
+
+
+@pytest.mark.parametrize(("end", "expected"), [("00:03.000", "shot_gap"), ("00:05.000", "shot_overlap")])
+def test_range_headers_are_diagnosed_against_the_next_cut(end, expected):
+    prompt = VALID_BASE.replace("[Shot 1]", f"[Shot 1] 00:00.000–{end},").replace("00:03.500", "00:04.000")
+    assert {"invalid_shot_header", expected} <= {item.code for item in validate_prompt(prompt, H3Mode.T2VA, 14).findings}
+
+
+def test_literal_shot_markers_timestamps_and_subject_tokens_do_not_bind(image_asset_factory):
+    prompt = valid_ref_prompt().replace(
+        "<Subject 1> (S1) says, <d>[English] Ready?</d>",
+        'A sign says "<Subject 1>". A radio plays <d>[English] [Shot 7] At 00:14.500, the video ends.</d>',
+    )
+    result = validate_prompt(prompt, H3Mode.REF2VA, 14, [image_asset_factory()], expected_shots=1)
+    assert [item.code for item in result.findings] == ["retention_subject_not_in_shot"]
+
+
 def test_i2va_exact_alignment(image_asset_factory):
     prompt = "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\n\n" + VALID_BASE
     result = validate_prompt(prompt, H3Mode.I2VA, 8, [image_asset_factory(role="first_frame_anchor")])

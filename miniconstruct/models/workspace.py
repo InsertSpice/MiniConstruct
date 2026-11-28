@@ -207,12 +207,15 @@ class SubjectRecord(BaseModel):
     number: int = Field(ge=1)
 
 
+MEDIA_UPLOAD_TOKEN_PATTERN = r"^[0-9a-f]{32}$"
+
+
 class MediaPayload(BaseModel):
     """Opaque backend authority; never file bytes or filesystem paths."""
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     byte_length: int = Field(alias="byteLength", gt=0, le=512 * 1024 * 1024)
-    upload_id: str | None = Field(default=None, alias="uploadId", pattern=r"^[0-9a-f]{32}$")
+    upload_id: str | None = Field(default=None, alias="uploadId", pattern=MEDIA_UPLOAD_TOKEN_PATTERN)
     project_id: str | None = Field(default=None, alias="projectId", pattern=r"^[0-9a-f-]{36}$")
 
 

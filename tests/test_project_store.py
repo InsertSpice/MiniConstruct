@@ -23,6 +23,8 @@ from miniconstruct.project_store import (
 )
 from miniconstruct.models.workspace import ImagePayload
 from miniconstruct.models.story_memory import StoryContinuityMemory
+from miniconstruct.models.story_creative_direction import StoryCreativeDirection
+from miniconstruct.models.story_planning_style import StoryPlanningStyle
 from miniconstruct.models.api import (
     EndpointProfile,
     GenerationCreateRequest,
@@ -724,6 +726,45 @@ def _downgrade_manifest_to_v1(manifest: dict) -> dict:
         "workspace": workspace,
         "assetFiles": generation["assetFiles"],
     }
+
+
+@pytest.mark.parametrize("field", ["storyCreativeDirection", "storyPlanningStyle"])
+def test_v1_malformed_pruned_story_authority_is_rejected_without_rewriting(
+    tmp_path: Path, workspace_factory, field: str,
+):
+    store = ProjectStore(tmp_path)
+    created = store.create_project(workspace_factory(projectName="Legacy v1 compatibility fields"))
+    path = _manifest_path(tmp_path, created.project_id)
+    legacy = _downgrade_manifest_to_v1(json.loads(path.read_text(encoding="utf-8")))
+    legacy[field] = None
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    before = path.read_bytes()
+
+    with pytest.raises(MalformedProjectError, match="Malformed project.json"):
+        store.load_project(created.project_id)
+
+    assert path.read_bytes() == before
+
+
+def test_v1_valid_manifest_and_valid_newer_story_fields_remain_readable_and_pruned(
+    tmp_path: Path, workspace_factory,
+):
+    store = ProjectStore(tmp_path)
+    created = store.create_project(workspace_factory(projectName="Legacy v1"))
+    path = _manifest_path(tmp_path, created.project_id)
+    legacy = _downgrade_manifest_to_v1(json.loads(path.read_text(encoding="utf-8")))
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+
+    ordinary = store.load_project(created.project_id)
+    assert ordinary.project_id == created.project_id
+
+    legacy["storyCreativeDirection"] = StoryCreativeDirection().model_dump(mode="json", by_alias=True)
+    legacy["storyPlanningStyle"] = StoryPlanningStyle().model_dump(mode="json", by_alias=True)
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    with_newer_fields = store.load_project(created.project_id)
+    assert with_newer_fields.story_creative_direction == StoryCreativeDirection()
+    assert with_newer_fields.story_planning_style == StoryPlanningStyle()
+    assert json.loads(path.read_text(encoding="utf-8")) == legacy
 
 
 def _downgrade_manifest_to_v2(manifest: dict) -> dict:

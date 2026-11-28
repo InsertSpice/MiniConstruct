@@ -210,7 +210,7 @@ def _parse_plan(raw: str, allowed_asset_refs: frozenset[tuple[str, str]]) -> Ass
         value = json.loads(raw)
         plan = AssistedGenerationPlan.model_validate(value)
     except (json.JSONDecodeError, TypeError, ValueError) as exc:
-        raise LLMBackendError("The planning model returned malformed structured JSON.", 502) from exc
+        raise LLMBackendError("The planning model returned malformed structured JSON.", category="planning_validation") from exc
     filtered = [
         recommendation for recommendation in plan.reference_recommendations
         if (recommendation.source.value, recommendation.asset_id) in allowed_asset_refs
@@ -249,7 +249,7 @@ def validate_revision_result(
 ) -> None:
     selected = set(request.scopes)
     if PlanningRevisionScope.DIALOGUE in selected and "dialogue" not in plan.model_fields_set:
-        raise LLMBackendError("The planning model omitted selected field 'dialogue'.", 502)
+        raise LLMBackendError("The planning model omitted selected field 'dialogue'.", category="planning_validation")
     current = {
         PlanningRevisionScope.MAIN_PROMPT: request.workspace.creative_request,
         PlanningRevisionScope.DIALOGUE: request.workspace.dialogue,
@@ -268,7 +268,7 @@ def validate_revision_result(
     }
     for scope, value in current.items():
         if scope not in selected and proposed[scope] != value:
-            raise LLMBackendError(f"The planning model changed unselected field {scope.value!r}.", 502)
+            raise LLMBackendError(f"The planning model changed unselected field {scope.value!r}.", category="planning_validation")
 
 
 async def revise_plan(

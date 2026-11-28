@@ -493,22 +493,40 @@ def send_generation(body: ExecutionSendRequest, *, store=None, config=None, tran
                                   workflowControlFingerprint=prepared.workflow_control_fingerprint,
                                   retryOfSubmissionId=_retry_source.id if _retry_source else None,
                                   promptSnapshot=prompt_snapshot, job=RendererJobState(status="queued"))
-    warning, fingerprint, submission_id, continuation_id = None, None, None, None
-    revision = {}
-    try:
-        with stage("persist"):
-            output_state = store.record_render_submission(str(body.project_id), str(body.generation_id), submission,
+    warning = output_state = continuation_id = None
+    project_id, generation_id = str(body.project_id), str(body.generation_id)
+    persistence_errors = (OSError, ValueError, ProjectStoreError)
+    with stage("persist"):
+        try:
+            output_state = store.record_render_submission(project_id, generation_id, submission,
                                                          expected_generated_state_epoch=generated_state_epoch)
-            fingerprint, submission_id = output_state["projectFingerprint"], submission.id
-            revision = {key: output_state[key] for key in ("projectEditFingerprint", "projectUpdatedAt")}
+        except persistence_errors:
+            warning = "its local RenderSubmission could not be confirmed"
+        else:
             if prepared.native_continuation:
-                record = store.record_continuation(str(body.project_id), str(body.generation_id), prepared.native_continuation,
-                                                   submission, prepared.current_fingerprint, prepared.execution_fingerprint)
-                continuation_id = record.id
-    except (OSError, ValueError, ProjectStoreError):
-        # Acceptance cannot be rolled back. Do not present a persistence failure as a failed Send.
-        warning = "ComfyUI accepted this job, but its Project provenance could not be saved. Keep the Prompt ID; do not resend automatically."
-    return ExecutionSendResult(continuationExecutionId=continuation_id, renderSubmissionId=submission_id, provenanceWarning=warning, projectFingerprint=fingerprint,
+                try:
+                    record = store.record_continuation(project_id, generation_id, prepared.native_continuation,
+                                                       submission, prepared.current_fingerprint, prepared.execution_fingerprint)
+                    continuation_id = record.id
+                except (InvalidBindings, *persistence_errors):
+                    # The parent may have been cleared between writes. Establish its
+                    # availability and Project revision from the same fresh snapshot.
+                    try:
+                        output_state = store.generation_outputs(project_id, generation_id)
+                    except persistence_errors:
+                        output_state = None
+                    if output_state is not None and any(
+                        row["id"] == str(submission.id) for row in output_state["renderSubmissions"]
+                    ):
+                        warning = "its RenderSubmission is available and its native continuation provenance could not be confirmed"
+                    else:
+                        output_state = None
+                        warning = "its local Project provenance was cleared or is unavailable"
+    if warning:
+        warning = f"ComfyUI accepted this job, but {warning}. Keep the Prompt ID and check ComfyUI before sending again."
+    revision = {key: output_state[key] for key in ("projectFingerprint", "projectEditFingerprint", "projectUpdatedAt")} if output_state is not None else {}
+    return ExecutionSendResult(continuationExecutionId=continuation_id, renderSubmissionId=submission.id if output_state is not None else None,
+                               provenanceWarning=warning,
                                stagingWarning=client.staging_warning,
                                **revision,
                                retryOfSubmissionId=_retry_source.id if _retry_source else None,

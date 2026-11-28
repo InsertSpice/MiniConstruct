@@ -13,6 +13,8 @@ import secrets
 import time
 from typing import Any
 
+from starlette.concurrency import run_in_threadpool
+
 from miniconstruct.h3.builder import AssembledPrompt, assemble_prompt
 from miniconstruct.context_capacity import preflight_request_capacity
 from miniconstruct.llm.compatibility import prepare_messages
@@ -56,12 +58,19 @@ def resolved_generation_seeds(request: GenerationRequest) -> list[int | None]:
     return [None] * request.workspace.variations
 
 
+def _capture_narrative_request(steps):
+    try:
+        return next(steps), None
+    except StopIteration as done:
+        return None, done.value
+
+
 def resolve_narrative_request(request, store=None):
     steps = _narrative_request_steps(request, store)
-    try:
-        project_store, project_id, generation_id, workspace = next(steps)
-    except StopIteration as done:
-        return done.value
+    snapshot, resolved = _capture_narrative_request(steps)
+    if snapshot is None:
+        return resolved
+    project_store, project_id, generation_id, workspace = snapshot
     handoff = project_store.visual_handoff(project_id, generation_id, workspace, materialize=True)
     try:
         steps.send(handoff)
@@ -71,10 +80,15 @@ def resolve_narrative_request(request, store=None):
 
 async def resolve_narrative_request_async(request, store=None):
     steps = _narrative_request_steps(request, store)
-    try:
-        project_store, project_id, generation_id, workspace = next(steps)
-    except StopIteration as done:
-        return done.value
+    if request.filesystem_project_id is not None and not request._narrative_resolved:
+        # The generator releases the entire canonical snapshot transaction
+        # before yielding. A cancelled owner never resumes it to materialize.
+        snapshot, resolved = await run_in_threadpool(_capture_narrative_request, steps)
+    else:
+        snapshot, resolved = _capture_narrative_request(steps)
+    if snapshot is None:
+        return resolved
+    project_store, project_id, generation_id, workspace = snapshot
     handoff = await project_store.visual_handoff_async(project_id, generation_id, workspace, materialize=True)
     try:
         steps.send(handoff)
@@ -94,46 +108,43 @@ def _narrative_request_steps(request, store=None):
     if request.filesystem_project_id is not None:
         from miniconstruct.project_store import ProjectStore
         project_store = store or ProjectStore()
-        if request.authoring_path == "story":
-            if not request.generation_id:
-                raise ValueError("Generate from Story requires a saved Generation")
-            saved = project_store.read_generation(request.filesystem_project_id, request.generation_id)
-            resolved.workspace = saved.workspace
-            resolved._story_context = project_store.story_h3_context(request.filesystem_project_id, request.generation_id)
         from miniconstruct.take_store import transaction, invalid
+        project_id = request.filesystem_project_id
+        generation_id = request.generation_id
         with transaction():
-            # New filesystem operations cannot use historical/browser-only
-            # Pictures. Preserve unrelated unsaved one-shot authoring, but fail
-            # closed until the dedicated reference boundary has agreed.
-            saved = (project_store.read_generation(request.filesystem_project_id, request.generation_id)
-                     if request.generation_id else project_store.load_project(request.filesystem_project_id))
+            if request.authoring_path == "story" and not generation_id:
+                raise ValueError("Generate from Story requires a saved Generation")
+            if generation_id:
+                saved = project_store.read_generation(project_id, generation_id)
+            else:
+                saved = project_store.load_project(project_id)
+                generation_id = saved.active_generation_id
+            if request.authoring_path == "story":
+                resolved.workspace = saved.workspace
+                resolved._story_context = project_store.story_h3_context(project_id, generation_id)
+            # Both saved document types project the Sequence language onto the
+            # Workspace. Keep an explicit request override through materialization.
+            language = getattr(request, "sequence_dialogue_language", None) or saved.workspace.dialogue_language
+            # One-shot retains browser authoring edits subject to canonical reference agreement.
             from miniconstruct.execution_authoring import execution_authoring_fingerprint
             def reference_source(workspace):
                 required = workspace.structural_subject_ids()
-                return saved.workspace.model_copy(update={"assets": workspace.assets,
+                return saved.workspace.model_copy(update={"mode": resolved.workspace.mode, "assets": workspace.assets,
                     "subjects": [subject for subject in workspace.subjects if subject.id in required]})
             if execution_authoring_fingerprint(reference_source(resolved.workspace)) != execution_authoring_fingerprint(reference_source(saved.workspace)):
                 raise invalid("Reference Assets differ from saved authority. Synchronize Reference Assets before authoring.")
             resolved._continuity_context = project_store.h3_continuity_context(
-                request.filesystem_project_id, request.generation_id)
+                project_id, generation_id)
             if request.authoring_path == "one_shot":
                 from miniconstruct.h3.continuity import one_shot_continuity_context
                 resolved._continuity_context = one_shot_continuity_context(resolved._continuity_context)
             resolved._narrative_subjects = project_store.generation_narrative_subjects(
-                request.filesystem_project_id, resolved.workspace)
+                project_id, resolved.workspace)
             handoff_identity = project_store.visual_handoff(
-                request.filesystem_project_id, request.generation_id, resolved.workspace, strict=False).identity
-        resolved._visual_handoff = yield (project_store, request.filesystem_project_id,
-                                          request.generation_id, resolved.workspace)
+                project_id, generation_id, resolved.workspace, strict=False).identity
+        resolved._visual_handoff = yield (project_store, project_id, generation_id, resolved.workspace)
         if resolved._visual_handoff.identity != handoff_identity:
             raise invalid("Endpoint source or Visual Handoff changed during request assembly; retry")
-        # Handoff availability is live execution state, not immutable H3 output truth.
-        # An explicit request-only value represents the user's unsaved normal
-        # generation choice. Without it, the saved Project Sequence remains
-        # authoritative for compatibility/API clients.
-        language = getattr(request, "sequence_dialogue_language", None)
-        if language is None:
-            language = project_store.load_project(request.filesystem_project_id).dialogue_language
         resolved.workspace = resolved.workspace.model_copy(update={"dialogue_language": language})
     else:
         resolved._narrative_subjects = []
@@ -160,12 +171,21 @@ def _narrative_request_steps(request, store=None):
 
 def revalidate_native_authoring(request, store=None):
     if request.effective_workspace._native_i2va:
-        from miniconstruct.project_store import ProjectStore
-        from miniconstruct.take_store import invalid
-        handoff = (store or ProjectStore()).visual_handoff(request.filesystem_project_id, request.generation_id,
-                                                         request.workspace)
-        if handoff.identity != request._visual_handoff.identity:
-            raise invalid("Native-only I2VA source or successor Profile changed during authoring; generate again.")
+        _revalidate_native_authority(request, store)
+
+
+async def revalidate_native_authoring_async(request, store=None):
+    if request.effective_workspace._native_i2va:
+        await run_in_threadpool(_revalidate_native_authority, request, store)
+
+
+def _revalidate_native_authority(request, store):
+    from miniconstruct.project_store import ProjectStore
+    from miniconstruct.take_store import invalid
+    handoff = (store or ProjectStore()).visual_handoff(request.filesystem_project_id, request.generation_id,
+                                                     request.workspace)
+    if handoff.identity != request._visual_handoff.identity:
+        raise invalid("Native-only I2VA source or successor Profile changed during authoring; generate again.")
 
 
 async def generate_workspace_prompts(
@@ -200,12 +220,12 @@ async def generate_workspace_prompts(
         warnings.append(capacity["completionBudgetWarning"])
     results: list[ProductionVariation] = []
     for seed in resolved_generation_seeds(request):
-        revalidate_native_authoring(request)
+        await revalidate_native_authoring_async(request)
         settings = request.llm.model_copy(update={"seed": seed})
         started = time.perf_counter()
         async with client_factory(settings) as client:
             prompt = await client.generate(deepcopy(assembled.messages))
-            revalidate_native_authoring(request)
+            await revalidate_native_authoring_async(request)
             elapsed_ms = (time.perf_counter() - started) * 1000
             seed_unsupported = bool(getattr(client, "seed_unsupported", False))
             if seed_unsupported:

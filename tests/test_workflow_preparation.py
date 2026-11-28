@@ -120,7 +120,7 @@ def test_execution_setup_sync_is_bounded_atomic_and_concurrency_checked(tmp_path
         assert receipt["projectFingerprint"] != fingerprint
         assert client.put(url, json={**body, "expectedProjectFingerprint": receipt["projectFingerprint"]}).json() == receipt
         stale = client.put(url, json={**body, "aspectRatio": "9:16"})
-        assert stale.status_code == 422
+        assert stale.status_code == 409
         assert "Project changed since loading" in stale.text
     saved = store.read_generation(project.project_id, project.active_generation_id).workspace.model_dump(by_alias=True)
     assert saved == {**original, "durationSeconds": 8.0, "aspectRatio": "16:9"}

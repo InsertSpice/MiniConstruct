@@ -26,8 +26,8 @@ def test_standard_main_prompt_messages_preserve_baseline_plus_shared_policies():
         "creativeRequest": "A courier waits beneath a station clock, then notices the last train pull away.",
     })
     messages = assemble_prompt(workspace, False).messages
-    # Pin base-mode prompt assembly after removing the later liveliness layer.
-    base_mode_digest = "bc62df4da011f66f19ac3cf65566d3df8da03c9d70d2a11b87aae6de2de7bebd"
+    # Pin base-mode prompt assembly, including the duration boundary instructions.
+    base_mode_digest = "b12cb18af8814d73cb98f7a34bf2fe8949e8f955ee4617d8969ba67409a22ca8"
     section = "\n\n## %s\n\n%s" % natural_liveliness_layer()
     assert messages[0]["content"].count(section) == 1
     stripped = deepcopy(messages)
@@ -42,7 +42,7 @@ def test_standard_main_prompt_messages_preserve_baseline_plus_shared_policies():
         "- `<Subject N>` is a stable visible entity independent of asset numbering; one Subject may combine several assets.",
     )
     assert hashlib.sha256(canonical_json(stripped)).hexdigest() == base_mode_digest
-    assert hashlib.sha256(canonical_json(messages)).hexdigest() == "7beed78637c740a161dcb6e4a5183feae51b4dca88b5d7386cd6ea380988b928"
+    assert hashlib.sha256(canonical_json(messages)).hexdigest() == "476475e672cb189b140177bc04bfe3e80cda6b25dc731a7729ad7af152615f68"
 
 
 def test_one_shot_prompt_detail_emits_only_selected_non_default_policy(workspace_factory):

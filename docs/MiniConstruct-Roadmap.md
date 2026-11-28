@@ -1,5 +1,113 @@
 # MiniConstruct Roadmap — Continuity 2.0
 
+**Cross-mode reference authority - P2 - Correctness - Confirmed. Resolved after independent code review.** This finding is separate from the historical 25-finding audit. The established defect was that one-shot reference comparison projected both inputs through the saved Workspace mode. When the unsaved live mode changed, this could omit newly active references or compare the wrong active set. The production change is limited to evaluating both reference comparison inputs under the effective live mode, retaining the existing fingerprint, structural Subject projection and mismatch diagnostic. Story continues to use saved authority; unrelated one-shot edits do not require a Workspace Save. Inactive references retain their existing treatment, and canonical reference synchronization, routing, Format Audit, Visual Handoff, native I2VA and Spoken Output behavior are unchanged.
+
+Provider-free regression coverage exercises unchanged and changed media, content identity, Picture content and ordering, first-frame authority, required Subjects, same-mode comparisons, inactive changes, synchronization, newly supplied Video, Audio and first-frame Picture references against an empty canonical collection, saved Story, and the Generation, Revision, Repair and Instructions entry points. Verification: 24 cross-mode regression cases passed (including 21 retained cases); 328 focused Python tests passed before final additions; 58 focused JavaScript reference and navigation tests passed. Final complete provider-free Python suite: 3,235 passed, six platform-specific symlink skips and one existing Starlette TestClient deprecation warning.
+
+**Malformed Project isolation (AUD-008).** Legacy adapter inputs are checked before
+pruning so one malformed manifest cannot hide healthy Projects or escape the
+store error contract. Supported schema adapters and read-only listing behavior
+remain intact. Resolved after final independent code review.
+
+**Execution setup stale snapshots (AUD-024).** Stale Project snapshots from setup
+and duration writes return the established HTTP 409 conflict detail while input
+validation and missing-record statuses retain their existing mappings.
+Resolved after final independent code review.
+
+**Batch H verification.** Initial focused tests: 321 passed, one skipped. Final focused Batch H
+and legacy manifest tests: 90 passed, one skipped. Complete Python suite: 3,117 passed,
+six platform-specific symlink tests skipped, with one existing Starlette TestClient
+deprecation warning.
+
+**Workspace-aware H3 Format Audit (AUD-006).** Audit uses the generation validator on effective
+reference labels, including routed media and Visual Handoff. Saved Story uses the
+canonical Generation; one-shot keeps live structural inputs and, for saved Projects,
+uses saved dialogue authority. Missing Spoken Output or Subject mappings produce partial-audit
+warnings rather than invented authority. Resolved after final independent code review.
+
+**Ordered Exact Dialogue occurrences (AUD-014).** Each authored turn needs its own exact
+H3 block in authored order. Repeated text does not hide missing or incorrect language tags.
+Resolved after final independent code review.
+
+**Instructions preview dialogue contract (AUD-015).** Preview never translates or edits
+dialogue. A required stale or missing Spoken Output returns a safe 409 with refresh
+guidance. Resolved after final independent code review.
+
+Batch F verification: 443 focused Python tests and 154 focused JavaScript tests passed. Complete suites: 3,079 Python tests passed, six Windows symlink tests skipped, and 753 JavaScript tests passed. Python reported the existing Starlette TestClient deprecation warning.
+
+**Revision and Repair Spoken Output authority (separate P2 correctness finding — Confirmed).** Implemented, pending independent review; not part of the historical 25-finding audit. Against committed `c9478be49d41c22f2dcd1a6f68db800926987795`, the provider-free investigation reproduced an authored `Kent: Run!` / current Japanese `Kent: 逃げて！` mismatch: Generation and Format Audit accepted the correct Japanese H3 block, while Revision reported false `dialogue_changed` findings for valid visual-only changes and marked source-English substitution valid; Repair invoked a model for a valid prompt, rejected a section repair preserving Japanese, accepted one substituting English, and escalated a deterministic identity citation correction unnecessarily. The new reproduction regressions initially failed all six affected cases; the Generation/Format Audit control passed. Repeating the probe in an isolated archive of the committed source confirmed the exact finding/status outcomes, including one unnecessary model request for each otherwise-valid and local-identity Repair scenario.
+
+Revision and Repair now use a transient, current-only Spoken Output projection after canonical Story or live one-shot resolution, Visual Handoff and execution routing. Model assembly (including the current Generation dialogue field in Story context), original/candidate validation and local Repair use the same resolution currency contract: As Written uses authored dialogue, current/user-edited resolutions use the applicable spoken text, and empty dialogue needs no translation. Missing or stale resolutions preserve availability and skip exact translated-payload checks with the existing nonstructural `spoken_output_unavailable` warning while retaining applicable language-tag, structural and reference checks. Neither operation translates or saves projected authority. Assembly omits unavailable resolved dialogue and explicitly asks the writer to preserve existing spoken words rather than translate or reconcile them.
+
+Repair now checks ordered literal spoken occurrences at both deterministic and model-assisted adoption boundaries, independently of authored exact-dialogue validation. Replacement, removal, duplication, reordering and changed punctuation are rejected through the existing unresolved result, returning the original prompt. Clear block boundaries allow syntax/recognized-language metadata corrections; exact authoritative unwrapped turns can be wrapped when their occurrences are unambiguous. Unsupported leading brackets are not discarded without current exact authority confirming the payload. Ambiguous malformed/nested/unbalanced dialogue markers require manual review rather than guessing speech boundaries. The check does not infer natural-language speech from arbitrary prose or guarantee rendered speech; uncertain unsupported tags and malformed boundaries may require manual correction. Revision retains its existing candidate/explicit Apply policy. Existing unrelated findings remain subject to the existing comparison rules. Repair makes no model request for an already-valid prompt, an unavailable-output warning alone, or a completely successful deterministic local repair.
+
+**Independent review preservation follow-up.** Confirmed that unwrapped authoritative turns `Please Run!` and `Run!` could both be recovered from the same physical occurrence, allowing Repair to introduce a second utterance. Recovery now records complete character spans, rejects overlapping or ambiguous matches (including overlapping matches of the same payload) and recovered spans crossing existing dialogue blocks, and treats a following Unicode ellipsis or comparable sentence punctuation as an ambiguous longer utterance. It retains unambiguous wrapping, repeated distinct occurrences, literal punctuation, and the existing malformed-markup manual-review behavior. Helper and mocked Repair-route regressions reproduce the defect and cover shared-start and nested matches, distinct and insufficient occurrences, and literal brackets, quotes and ellipses, plus masked existing dialogue blocks. The 12 follow-up regression cases passed; the expanded focused suite passed 475 tests with one existing Starlette TestClient deprecation warning (32.76 seconds).
+
+Provider-free regressions cover current and user-edited Japanese, As Written, empty dialogue, missing/stale source or fingerprint, exact model-facing assemblies, multiple/repeated/special-punctuation utterances, markup/tag fixes, ambiguous malformed markup, deterministic preservation, unrelated shot-count errors, selected saved Story versus live one-shot, technical routed references, materialized endpoint handoff and native-only I2VA. They assert provider counts, no translation requests, original prompt retention on rejection, and nonmutation of authored/stored state. Final verification: 75 new regression cases total, including 12 passing overlap-preservation follow-up cases; 475 focused Python tests passed; complete provider-free Python suite: 3,211 passed, six platform-specific symlink skips, and one existing Starlette TestClient deprecation warning (535.10 seconds). No frontend files changed; the unchanged JavaScript baseline remains 778 passing tests. No live provider calls or renders.
+
+**Batch P version and documentation consistency (AUD-019, AUD-020).** Resolved after independent review. Source package, module, FastAPI/OpenAPI, health and architecture snapshot use 0.5.0. The public overlay retains its independent 0.5.1 replacement target. Export-compatible tests check source health and apply the production version replacement mechanism to an isolated four-file fixture. Focused version and public snapshot tests passed (3 tests). Complete provider-free Python suite: 3,136 passed, six platform-specific symlink skips, one existing Starlette TestClient deprecation warning (540.55 seconds). The native continuation guide links to maintained setup guidance, and Saved H3 Prompt wording distinguishes first save, exact duplicate reuse, updates to an existing stable entry, explicit Save As New and hash-conflict choices. No release or renderer validation was performed.
+
+**Batch N browser feedback and accessibility (AUD-016, AUD-022 and AUD-023).** Resolved after independent code review. Instructions preview responses are owned by the dialog session, selected authoring path, current request and Project/Generation navigation context, with checks after asynchronous preparation and assembly. The five H3 mode buttons now provide roving-tab radio navigation with wrapped arrow selection and Space activation while preserving pointer interaction and workspace restoration. Generation 422 feedback includes bounded actionable field paths and messages without displaying request inputs or image data. Deferred frontend and exact-envelope API regressions cover stale responses, navigation, mode keyboard behavior and ordinary diagnostics. Automated DOM assertions and a direct browser keyboard check passed; Windows screen-reader review remains outstanding.
+
+AUD-016 translation follow-up: an active translation owns its result and status independently of the Instructions dialog. A replacement inspector waits for that translation to settle, reuses valid Spoken Output without a duplicate provider call, and checks current dialogue authority before assembly. Newer user edits and changed Workspace authority are protected; cancellation and errors do not trigger automatic retries. The race was reproduced before the fix with the real provider coordinator. Verification: five consecutive focused runs passed (22 tests each); the complete JavaScript suite passed 778 tests, with no failures or skips.
+
+**Save As Picture transfers (AUD-011).** Resolved after independent code review. Final complete provider-free Python suite: 3,134 passed, six platform-specific symlink skips and one existing Starlette TestClient deprecation warning (538.30 seconds). Verified Picture buffers are published once per successful per-operation source, destination and digest identity, including canonical active Workspace references. Legacy unhashed paths retain their schema; conflicting authorities are checked separately and pending override blobs retain collision checks. Shared 1-, 8- and 32-Generation fixtures each now require one source verification read, no extra source or collision reads, one destination hydration read and one Picture write. Returned-document hydration and general filesystem race limitations remain.
+
+**Unchanged renderer poll writes (AUD-010).** Exact checks no longer publish a Project manifest when only the observation timestamp differs. Canonical revision and fingerprint stay stable; semantic job changes, late output import and native status repair still persist. Resolved after independent code review. Verification: 3,041 Python tests passed, six platform-specific symlink tests skipped, and 324 focused tests passed with one skip.
+
+**Fair renderer discovery (AUD-009).** Bounded foreground refresh rotates background exact-job checks across recorded Connections while retaining watcher priority and fresh queue observations. Resolved. Verification: 3,025 Python tests passed, six platform-specific tests skipped, 212 focused tests and nine new or strengthened review regressions passed.
+
+**Saved H3 Prompt edit conflicts (AUD-005).** Updates compare the loaded content hash under the Project transaction. Stale edits remain visible and can be reloaded or saved as a new entry. Resolved.
+
+**Temporary browser upload safety (AUD-018).** Audio/Video staging rejects
+redirected directories and unsafe file entries. Expiry removes only verified,
+inactive upload pairs with both files older than 24 hours; ambiguous leftovers
+and unrelated files are preserved. Active uploads and failure cleanup track
+ownership, and recovery verifies the opened payload before Project attachment.
+Implemented; pending independent review.
+
+**Provider failure handling (AUD-007 and AUD-025).** Explicit provider errors
+terminate SSE and JSON completions without publishing a partial prompt, revision,
+or Story proposal as complete. User-facing diagnostics use safe messages and
+preserve intentional Story raw-output controls. Streaming HTTP failures keep
+only a 500-byte decoded-body prefix for internal compatibility classification
+and stop reading once it is filled (HTTPX supplies whole chunks). Ordinary
+non-streaming requests still buffer their response; successful completions are
+not subject to this diagnostic limit. Interactive compatibility retries and
+strict benchmark single-dispatch accounting are unchanged.
+
+**Strict Story benchmark request integrity (AUD-013).** Story cases and each
+stateful phase now account for actual chat-completions dispatch attempts and
+preserve configured request parameters without interactive compatibility
+fallback. Provider-free MockTransport regressions cover streamed/non-streamed
+requests, seed-cache isolation, rejection and phase validation before fixture
+Apply. Implemented; pending independent review.
+
+**Project transaction responsiveness (AUD-012).** Ordinary Project and Story Apply
+transactions run in FastAPI workers without changing canonical lock ownership.
+Provider-free ASGI tests show that health and event-loop work continue while
+Save waits for the lock. Already-started writes may finish after disconnect;
+the correction does not make Save itself faster or remove Send's acceptance lock.
+
+**Story authoring consistency.** Generate from Story captures the saved Generation,
+Story context, Sequence language and visual source together. Provider-free tests
+interleave real Saves, Selected Take changes and renderer job updates with
+request assembly and verify the effective H3 inputs on both resolver paths.
+
+**Reference persistence reliability.** Reference sync and full Save invalidate stale
+execution selection and routing before publishing changed references. On an
+in-process write failure, the store restores the prior sidecar only after verifying
+the original manifest. Provider-free temporary-Project tests cover both write
+boundaries, failed recovery, and receipt failure after publication. Each metadata
+file is replaced atomically. Crash recovery across both files remains outside this guarantee.
+
+**Reference ingestion reliability.** Each picker selection or drop belongs to its
+original Project, Generation, and destination. Navigation stops pending files before
+they can attach to another Generation. Earlier saved attachments remain in place.
+For supported Video and Audio files with an empty or generic browser MIME, the
+filename extension supplies the same MIME for classification, upload, and saved
+metadata. Provider-free frontend and API regressions cover both corrections.
+
 **Workflow Profile duplication (2026-10-26):** Duplicate opens an independent unsaved
 copy in the existing editor, preserving the exact graph and all typed reusable
 configuration. Save creates a fresh UUID through normal creation; Cancel/close
@@ -99,7 +207,7 @@ Phase A is complete. Phase B is complete for the manually validated production w
 
 ## Current architecture / version snapshot
 
-Package **0.4.0** (`pyproject.toml`, `miniconstruct.__version__`); Project schema **v17** (`project_store.PROJECT_SCHEMA_VERSION`); Workspace **v1** (`models.workspace.Workspace`); execution configuration **v7** (`execution.ExecutionConfig`); Project execution sidecar **v4** (`execution_state.ProjectExecutionState`). Older supported records adapt on read without rewriting and upgrade on their next canonical mutation. Historical version introductions below are milestones, not the current schema snapshot.
+Source package **0.5.0** (`pyproject.toml`, `miniconstruct.__version__`, FastAPI/OpenAPI and `/api/health`). The public export overlay independently replaces those version fields with its configured release target. An editable installation can retain older installed distribution metadata until it is reinstalled; the source checkout and running application report the source version. Project schema **v17** (`project_store.PROJECT_SCHEMA_VERSION`); Workspace **v1** (`models.workspace.Workspace`); execution configuration **v7** (`execution.ExecutionConfig`); Project execution sidecar **v4** (`execution_state.ProjectExecutionState`). Older supported records adapt on read without rewriting and upgrade on their next canonical mutation. Historical version introductions below are milestones, not the current schema snapshot.
 
 Project owns Sequence order, stable Subjects, Story authority, planning, Takes and observations. Workspace owns per-Generation H3 authoring inputs. The execution sidecar owns explicitly saved H3 prompt libraries, execution selections, routing, renderer preferences, Workflow Control values and native attempts. Machine-local configuration owns Connections and Workflow Profiles. Legacy History is preserved browser-local evidence, no longer populated or surfaced in the normal prompt UI; exact submission provenance and explicit Selected Take/native acceptance govern the rendered continuity loop.
 
@@ -116,7 +224,7 @@ Project owns Sequence order, stable Subjects, Story authority, planning, Takes a
 - Story Creative Direction and the eight ordinary H3 Tone / Performance controls. Auto remains valid; Story Planner leaves control enums to the user and Workspace.
 - Visual Style Auto now uses available Picture evidence when the prompt-writing model supports vision, preserves supported media and distinctive traits, respects Style / Appearance, Subject Identity, Environment and General Visual roles, and follows explicit user style changes. Without reliable inspectable or textual style evidence, it stays neutral. Provider-free tests cover prompt assembly across Generate, Story, Revision and Repair; an LLM behavior pass and rendered-output review remain outstanding. The policy guides the writer but cannot guarantee exact medium reproduction.
 - Explicit saved prompt libraries, selected **generated H3 prompt** provenance, staleness checks, workflow preparation, reference routing and explicit ComfyUI Send. A selected generated prompt is not a Selected Take.
-- Generation-owned **Saved H3 Prompts** replace the single saved draft and normal browser auto-History: multiple explicit immutable exact-text/hash snapshots in execution sidecar v4, newest first in an ordinary dropdown in the former History footprint beside Validation, with one wrapped detail preview and stable Save N numbers. Final-v4 `saveNumber`/`nextSaveNumber` never renumber/reuse deleted numbers; dedup and Save As retain them. Old v3 and provisional unnumbered v4 adapt in memory without read-time writes. Save appends/deduplicates; one matching normal-button selected-entry Load/Delete row avoids accidental replacement and confirms dirty loads. Save/Load set `activeSavedPromptId` for reopen/return restore unless a newer candidate takes precedence; active deletion clears the pointer without replacing visible text or execution selection. Restored text remains `manual_edit`, separate from execution adoption. A conservative 100-entry Generation limit rejects overflow with deletion guidance, never evicts user data. v3 single drafts migrate deterministically in memory without a read-time rewrite; actual mutation writes v4. Save As remaps libraries; new/duplicated/Story-created Generations start empty. Legacy browser History data is preserved, dormant, and not bulk-migrated.
+- Generation-owned **Saved H3 Prompts** replace the single saved draft and normal browser auto-History: exact-text/hash records in execution sidecar v4, newest first in an ordinary dropdown beside Validation, with one wrapped detail preview and stable Save N numbers. First Save creates an entry, or reuses an exact-content duplicate by SHA-256; Save on a candidate loaded from an existing entry updates that same stable UUID and Save number only when its expected-content hash still matches. A conflict preserves the unsaved visible draft and offers Load/reload or Save As New. Explicit Save As New always creates a separate entry, even for duplicate content. Final-v4 `saveNumber`/`nextSaveNumber` never renumber/reuse deleted numbers. Old v3 and provisional unnumbered v4 adapt in memory without read-time writes. Save/Load set `activeSavedPromptId` for reopen/return restore unless a newer candidate takes precedence; active deletion clears the pointer without replacing visible text or execution selection. Restored text remains `manual_edit`, separate from execution adoption. A conservative 100-entry Generation limit rejects overflow with deletion guidance, never evicts user data. v3 single drafts migrate deterministically in memory without a read-time rewrite; actual mutation writes v4. Save As remaps libraries; new/duplicated/Story-created Generations start empty. Legacy browser History data is preserved, dormant, and not bulk-migrated.
 - Compact native-attempt management replaces repeated cards with one labelled selector and one selected-attempt details/action area. Exact submission IDs join Send number, local timestamp, renderer/native status and known filename or multiple-output count. **✓ ACCEPTED** remains obvious; initial inspection chooses accepted, otherwise newest, while refresh preserves inspection. Available attempts offer Accept/Remove; accepted attempts offer Revoke (`available`, `accept=false`), retaining availability. Mark unavailable is removed from primary UX; renderer failure/cancellation still updates status. Native removal affects bookkeeping only and requires prior revocation/supersession for accepted attempts. Rendered Takes, renderer Watch/Reconnect, progress, Cancel, Recover, Retry/import and explicit native acceptance remain separate authority.
 - Actual **Rendered Takes** use one inspection dropdown, one details/action area and at most one Take preview. **✓ SELECTED** remains explicit Project authority; inspection defaults to selected, otherwise newest, and survives refresh without changing observations, Story context, Visual Handoff or native state. Exact Take IDs drive actions, and submission IDs drive Send labels. Supporting **ComfyUI render history (N)** is the bottom outer disclosure, closed initially/on Generation switch with compact live/latest summary; polling preserves user disclosure choice and all existing job controls/import remain inside.
 - Provider-free regression coverage and opt-in behavioral benchmarks with human review, no LLM judge.
@@ -280,6 +388,8 @@ Story Apply's automatic Environment carry remains unchanged. Viewpoint-neutral E
 
 Prepare verifies References and bounded H3 Setup; Send submits the prepared execution without repeating those writes. Unsaved Main Prompt, Story and notes no longer invalidate preparation through general editor dirtiness or become saved by Send. Unrelated Project revisions remain sendable only while the existing execution fingerprint matches; relevant Reference, Workflow Control, renderer seed and native lineage changes retain their checks. Scoped edit digests and ordered mutation receipts still protect actual authoring writes. Foreground refresh augments the default nonmutating summary with bounded recorded-Connection queue discovery and exact job checks before ranking. This identifies older running work hidden by stale queued status; legacy history lookup also resolves exact active queue identity. Failed transports are retired even during reconciliation, and browser disconnect promptly closes an idle upstream observer. Provider-free regressions cover immediate repeated Sends with random/fixed/default seeds, unsaved drafts, delayed receipts, real execution conflicts, exact submission provenance, fresh status priority, handoff and socket recovery; live ComfyUI validation remains outstanding.
 
+AUD-001 (batch A) preserves definitive ComfyUI acceptance in Send and Retry receipts when local recording fails. Clear Generated State still owns local history. Provider-free regressions exercise the clear between submission and native writes, local write failures, and Retry receipt ownership after reset or navigation.
+
 Foreground refresh selects the queue-established running job before waiting for sequential history reconciliation. The existing single 15-second cadence continues discovery, handoff and bounded reconnection while history downloads/status requests are pending; output import remains on the normal exact reconciliation path. Positive queue identity avoids redundant exact active-job confirmation, while queue absence still requires exact terminal truth. Controlled delayed-HTTP regressions cover this scheduling guarantee; live renderer validation remains outstanding.
 
 The one-shot **Render next ready Generation** action inspects saved Sequence order and exact render/selection authority, opens one candidate and runs ordinary Prepare in inspection mode; Send remains explicit. It stops at earlier active/unknown jobs and unresolved output decisions. Mechanically usable accepted native state remains eligible across Profile fingerprint drift. Readiness is advisory, not a permanent scheduler.
@@ -293,6 +403,25 @@ Current Project **v17**, Workspace **v1**, execution configuration **v7**, execu
 **Deferred behind production continuity.**
 
 Richer location/prop/relationship models, episode hierarchies and broad story planning may become useful after the rendered continuity loop works. Do not build a general Story Bible first. Preserve the completed Character Profiles and bounded Story operations; do not replace them with a monolithic planner or a single request for 100 detailed Generation plans.
+
+## Phase H — Sequence Assembly and Editorial Review
+
+**Accepted product direction; H0 design complete, approved after independent review** No Assembly production functionality has been implemented. See [Sequence Assembly architecture and integration design](sequence-assembly.md) for the source-grounded integration contracts, design, unresolved decisions and phase-specific acceptance criteria.
+
+The existing H3 authoring/Story/execution interface remains **Workbench**. A new **Assembly** workspace will share the active filesystem Project, ordered Generations, immutable rendered Take candidates, explicit Selected Take authority, RenderSubmission provenance, Observed End State and native continuation contracts. It is generation-aware editorial review, not a general nonlinear editor or second authoring pipeline. Switching workspaces must preserve unsaved authoring and existing provider/renderer lifecycle. Preview and temporary audition do not change canonical selection, native acceptance, observations or Prepare/Send authority. Every Generation remains visible, even without a playable Selected Take.
+
+| Increment | Scope / status |
+| --- | --- |
+| H0 — Architecture and integration design | Complete; approved after independent review; documentation only. |
+| H1 — Assembly workspace foundation | Proposed: selector, shared Project, read-only Sequence overview, highlight, individual Take browsing/preview, guarded Open in Workbench. Reuse current API and schema; bounded metadata/media reads. |
+| H2 — Take audition and selection | Proposed: transient audition state, explicit shared canonical selection, native-state visibility. Combined Select Take & Accept Native State only with exact eligibility and recoverable guarded dual-record commit; separate actions may ship first. |
+| H3 — Continuation provenance indicators | Proposed: evidence-scoped historical source match/mismatch/unknown/independence, direct vs earlier-chain warnings; preserve historical Takes. Existing native records support limited exact execution lineage, not general source-Take/visual/textual proof; optional prospective provenance capture requires separate review. |
+| H4 — Sequence playback | Proposed: actual media duration, global playhead/scrub, bounded next-clip preload, contextual audition and boundary review; stop at incomplete slot, no gapless guarantee. |
+| H5 — Non-destructive editorial trimming | Proposed: explicit in/out per Generation/Take + content identity, minimal justified Project persistence and migration; original media, observations and native endpoints unchanged. |
+| H6 — Combined video export | Proposed: coherent immutable source snapshot, optional detected FFmpeg/FFprobe, MP4 H.264/H.265 and WebM VP9, AAC/Opus or no audio stream, explicit normalization/copy/re-encode, truthful size estimate, safe background jobs/progress/cancel/download. |
+| H7 — Region replacement / partial regeneration | Experimental: separate matched-render FL2VA source-boundary research, human motion/camera/audio/seam review before implementation or production promotion. |
+
+H1–H4 should use existing Project schema where practical; no migration merely to display existing records. Each increment is independently reviewable and provider-free testable; actual H3 behavior and gapless playback are not established by synthetic tests. Environment geometry, temporal directing and other open Workbench/continuity research remain independent and can proceed between Assembly increments. No historical audit, benchmark or behavioral gate is superseded.
 
 ## Delivery discipline
 
@@ -321,7 +450,7 @@ See [benchmark suites](../benchmarks/README.md), [temporal directing](h3-tempora
 1. **Selective intra-shot temporal anchors:** compare ordinary chronological prose with sparse intra-shot temporal landmarks for a few meaningful multi-stage actions. Official H3 syntax clearly standardizes timestamps for shot cuts. One user-supplied dance render closely followed requested cut times; sparse intra-shot anchors appeared to influence coarse action timing/order, without exact pose-at-timestamp guarantees. This is supplied motivating evidence, not a repository-controlled passed gate. The existing temporal-directing suite now implements the provider-free `miku-intra-shot-actions` renderer gate with three isolated chronological/approximate/exact-form treatments and human timing-review packs; actual matched renders remain pending. The Environment prompt-authoring production gate is complete; this temporal renderer gate is implemented but unpromoted. Intra-shot timestamping is not promoted to production and does not promise frame-exact action scheduling.
 2. **Environment geometry and observed state:** continue investigating model-dependent room-topology drift and useful current spatial state evidenced by rendered Takes. The viewpoint-neutral prompt-authoring subproblem is already production-promoted. Do not expand canonical Environment architecture until further evidence warrants it. Panorama/multi-view remains optional experimental research.
 3. **Remaining validation:** broader visual-handoff/execution-control checks remain useful; keep prompt review separate from matched rendered comparisons.
-4. **Video combine/export:** deferred, not abandoned. Sequence assembly is a lower-priority workflow convenience; no combine/export design or implementation is part of this reconciliation.
+4. **Sequence Assembly / Video combine and export:** now accepted as Phase H feature development; H0 architecture prepared pending independent review, H1–H6 proposed, H7 experimental. This is a separate development track, not a solution to Environment geometry or temporal/continuity research. No combined export production functionality yet.
 5. **Larger scheduling / Story Bible:** revisit broader Phase F automation and Phase G only after continuity evidence justifies the added architecture.
 
 

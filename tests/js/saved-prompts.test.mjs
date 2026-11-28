@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
@@ -30,10 +31,11 @@ function fixture({ runtime = false } = {}) {
       const alreadySaved = Boolean(saved) && !body.savedPromptId;
       if (body.savedPromptId) {
         if (!saved) throw new Error("Saved H3 prompt does not belong to this Generation");
-        Object.assign(saved, { prompt: body.prompt, authoringPath: body.authoringPath, sourceFingerprint: fingerprint });
+        if (body.expectedSha256 !== saved.sha256) throw new Error("This saved prompt changed since it was loaded. Reload it or use Save As New.");
+        Object.assign(saved, { prompt: body.prompt, sha256: createHash("sha256").update(body.prompt).digest("hex"), authoringPath: body.authoringPath, sourceFingerprint: fingerprint });
       }
       if (!saved && l.prompts.length >= 100) throw new Error("Delete an older entry before saving another.");
-      if (!saved) { saved = { ...body, id: `id-${++nextId}`, saveNumber: l.nextSaveNumber++, sourceFingerprint: fingerprint, sha256: `hash-${nextId}`, savedAt: "2026-10-03T00:00:00Z" }; l.prompts.push(saved); }
+      if (!saved) { saved = { ...body, id: `id-${++nextId}`, saveNumber: l.nextSaveNumber++, sourceFingerprint: fingerprint, sha256: createHash("sha256").update(body.prompt).digest("hex"), savedAt: "2026-10-03T00:00:00Z" }; l.prompts.push(saved); }
       l.activeSavedPromptId = saved.id; return { ...response(g), alreadySaved };
     },
     loadH3Prompt: async (p, g, id) => { calls.push(["load", p, g, id]); library(g).activeSavedPromptId = id; return response(g); },
@@ -373,8 +375,8 @@ test("applied Revision, Format Audit and real Repair handler preserve loaded sav
   const state = { outputs: [f.output], outputIndex: 0, repairRunning: false };
   const sandbox = vm.createContext({ state, AbortController, providerContextEpoch: 1,
     providerActivity: { active: () => false, finish() {} }, providerAttempt: () => ({}), canStartRepair: () => true,
-    providerContextCurrent: () => true, syncReferenceAuthority: async () => {}, buildGenerateRequest: () => ({}),
-    $: () => ({ value: f.output.prompt }), api: { repair: async () => ({ prompt: "repaired", sourceFingerprint: "repair fingerprint", authoringPath: "one_shot" }) },
+    providerContextCurrent: () => true, syncReferenceAuthority: async () => {}, buildGenerateRequest: () => ({ workspace: { durationSeconds: 14 } }),
+    $: () => ({ value: "14" }), api: { repair: async () => ({ repairStatus: "repaired", prompt: "repaired", sourceFingerprint: "repair fingerprint", authoringPath: "one_shot" }) },
     markRevisionStale() {}, renderWarnings() {}, updateEjectButton() {}, toast: message => { assert.doesNotMatch(message, /not defined/); },
     renderOutput: () => { f.output = state.outputs[state.outputIndex]; ui.sync(); } });
   const app = readFileSync(new URL("../../web/js/app.js", import.meta.url), "utf8");
@@ -386,17 +388,47 @@ test("applied Revision, Format Audit and real Repair handler preserve loaded sav
   assert.equal(f.library("G1").prompts.length, 1); assert.equal(f.library("G1").prompts[0].prompt, "repaired");
 });
 
+test("unresolved repair keeps the exact output and provenance and shows the audit", async () => {
+  const prompt = "\r\n[Shot 2] At 00:14.500, the cyclist arrives.\r\n ";
+  const original = { prompt, authoringPath: "one_shot", sourceFingerprint: "original", savedPromptTarget: { id: "id-1" } };
+  const state = { outputs: [original], outputIndex: 0, repairRunning: false };
+  const audit = { valid: false, findings: [{ message: "Shot 2 begins at 00:14.500." }] };
+  const messages = [], warnings = [];
+  const sandbox = vm.createContext({ state, AbortController, providerContextEpoch: 1,
+    providerActivity: { active: () => false, finish() {} }, providerAttempt: () => ({}), canStartRepair: () => true,
+    providerContextCurrent: () => true, syncReferenceAuthority: async () => {}, buildGenerateRequest: () => ({ workspace: { durationSeconds: 14 } }),
+    $: () => ({ value: "14" }), api: { repair: async request => {
+      assert.equal(request.prompt, prompt);
+      return { repairStatus: "unresolved", validation: audit, warnings: ["Review the flagged cut."] };
+    } },
+    markRevisionStale() { assert.fail("unresolved repair replaced the source"); },
+    renderWarnings(items) { warnings.push(...items); }, updateEjectButton() {}, renderOutput() {},
+    toast: message => messages.push(message) });
+  const app = readFileSync(new URL("../../web/js/app.js", import.meta.url), "utf8");
+  vm.runInContext(app.slice(app.indexOf("async function repairCurrent()"), app.indexOf("async function showInstructions()")), sandbox);
+  await sandbox.repairCurrent();
+  assert.equal(state.outputs[0], original);
+  assert.equal(original.prompt, prompt);
+  assert.equal(original.sourceFingerprint, "original");
+  assert.equal(original.savedPromptTarget.id, "id-1");
+  assert.equal(original.currentAudit, audit);
+  assert.deepEqual(warnings, ["Review the flagged cut."]);
+  assert.match(messages[0], /could not resolve.*Format Audit/);
+});
+
 test("real Generate and Regenerate handler create independent candidates and first saves", async () => {
   const f = fixture(), ui = f.mount(); await ui.load();
   f.output = { prompt: "saved A" }; ui.sync(); await ui.saveCurrent();
   const state = { outputs: [f.output], outputIndex: 0, activeProjectType: "filesystem" };
   const controls = { classList: { add() {} } }, errors = [];
-  let next = 0;
+  let next = 0, selectedDuration = 14;
+  const requestedDurations = [];
   const sandbox = vm.createContext({ state, AbortController, providerContextEpoch: 1,
     providerActivity: { active: () => false, finish() {} }, providerAttempt: () => ({}), generationClickIntent: () => "start",
     providerContextCurrent: () => true, syncReferenceAuthority: async () => {}, persistSettings() {}, ensureDialogueResolution: async () => {},
-    buildGenerateRequest: () => ({ workspace: { variations: 1 }, executionRouting: {} }), snapshotGenerationRequest: x => x,
-    $: () => controls, api: { streamGenerate: async (_request, { onEvent }) => {
+    buildGenerateRequest: () => ({ workspace: { variations: 1, durationSeconds: selectedDuration }, executionRouting: {} }), snapshotGenerationRequest: x => x,
+    $: () => controls, api: { streamGenerate: async (request, { onEvent }) => {
+      requestedDurations.push(request.workspace.durationSeconds);
       onEvent({ event: "complete", data: { variation: 0, prompt: `generated ${++next}`, sourceFingerprint: "new fingerprint" } });
     } }, renderPerformance() {}, setGenerationStatus() {}, setGenerationControls() {},
     markRevisionStale() {}, renderWarnings() {}, updateEjectButton() {}, toast: message => errors.push(message), workflowPreparation: null, renderedTakes: null,
@@ -405,12 +437,14 @@ test("real Generate and Regenerate handler create independent candidates and fir
   vm.runInContext(app.slice(app.indexOf('async function generate(authoringPath'), app.indexOf('function renderWarnings(')), sandbox);
   for (const action of ["Generate", "Regenerate"]) {
     // Both toolbar actions invoke this same handler; Regenerate supplies current authoringPath.
+    if (action === "Regenerate") selectedDuration = 13;
     await sandbox.generate(action === "Regenerate" ? f.output.authoringPath : "one_shot");
     assert.deepEqual(errors, []);
     assert.equal(f.output.savedPromptTarget, undefined); assert.equal(f.output.generationStatus, "complete");
     await ui.saveCurrent();
   }
   assert.deepEqual(errors, []);
+  assert.deepEqual(requestedDurations, [14, 13]);
   assert.deepEqual(f.library("G1").prompts.map(p => p.prompt), ["saved A", "generated 1", "generated 2"]);
 });
 
@@ -418,7 +452,7 @@ test("Project copy restoration scopes its target to copied ownership; reset clea
   const f = fixture(), ui = f.mount(); await ui.load();
   f.output = { prompt: "source" }; ui.sync(); await ui.saveCurrent();
   f.context.projectId = "copied-project"; f.output = null; await ui.load();
-  assert.deepEqual(f.output.savedPromptTarget, { key: "copied-project/G1", id: "id-1" });
+  assert.deepEqual(f.output.savedPromptTarget, { key: "copied-project/G1", id: "id-1", expectedSha256: f.library("G1").prompts[0].sha256 });
   ui.reset(); assert.equal(f.output.savedPromptTarget, undefined);
   f.output = null; await ui.load({ restore: false }); assert.equal(f.output, null);
 });
@@ -458,9 +492,111 @@ test("manual edits during first Save and Save As New inherit the successful save
   let saving = ui.saveCurrent(); await Promise.resolve(); await Promise.resolve();
   f.output = markOutputManuallyEdited(f.output, "B"); release(); await saving;
   assert.equal(f.output.savedPromptTarget.id, "id-1");
+  assert.equal(f.output.savedPromptTarget.expectedSha256, f.library("G1").prompts[0].sha256);
   saving = ui.saveCurrent(true); await Promise.resolve(); await Promise.resolve();
   f.output = markOutputManuallyEdited(f.output, "C"); release(); await saving;
   assert.equal(f.output.savedPromptTarget.id, "id-2");
+  assert.equal(f.output.savedPromptTarget.expectedSha256, f.library("G1").prompts[1].sha256);
   f.api.saveH3Prompt = save; await ui.saveCurrent();
   assert.deepEqual(f.library("G1").prompts.map(p => p.prompt), ["A", "C"]);
+});
+
+test("stale draft survives list refresh and conflict; explicit Save As New preserves it", async () => {
+  const f = fixture(), ui = f.mount(); await ui.load();
+  f.output = { prompt: "original" }; ui.sync(); await ui.saveCurrent();
+  const expected = f.output.savedPromptTarget.expectedSha256;
+  f.output = markOutputManuallyEdited(f.output, "my draft");
+  const other = f.library("G1").prompts[0];
+  other.prompt = "other edit"; other.sha256 = createHash("sha256").update(other.prompt).digest("hex");
+  await ui.load({ restore: false });
+  assert.equal(f.output.savedPromptTarget.expectedSha256, expected);
+  const count = f.calls.filter(x => x[0] === "save").length;
+  await ui.saveCurrent();
+  assert.equal(f.calls.filter(x => x[0] === "save").length, count + 1);
+  assert.equal(f.output.prompt, "my draft"); assert.equal(f.output.savedPromptTarget.expectedSha256, expected);
+  assert.equal(f.status(), "Unsaved changes");
+  assert.match(f.notifications.at(-1), /Reload.*Save As New/);
+  await ui.saveCurrent(true);
+  assert.equal(f.output.savedPromptTarget.id, "id-2");
+  assert.equal(f.output.savedPromptTarget.expectedSha256, f.library("G1").prompts[1].sha256);
+});
+
+test("late conflict does not affect replacement generation", async () => {
+  const f = fixture(), ui = f.mount(); await ui.load(); f.output = { prompt: "original" }; ui.sync(); await ui.saveCurrent();
+  f.output = markOutputManuallyEdited(f.output, "draft");
+  let reject; f.api.saveH3Prompt = () => new Promise((_, fail) => { reject = fail; });
+  const pending = ui.saveCurrent();
+  f.context.generationId = "G2"; f.output = { prompt: "replacement" }; await ui.load();
+  const before = f.notifications.length; reject(new Error("conflict")); await pending;
+  assert.equal(f.output.prompt, "replacement"); assert.equal(f.output.savedPromptTarget, undefined);
+  assert.equal(f.notifications.length, before);
+});
+
+for (const operation of ["update", "save-as-new", "first-save"]) {
+  test(`late ${operation} settles remembered lineage after navigation`, async () => {
+    const f = fixture(), ui = f.mount(); await ui.load();
+    if (operation !== "first-save") {
+      f.output = { prompt: "original" }; ui.sync(); await ui.saveCurrent(); await ui.loadSelected();
+      f.output = markOutputManuallyEdited(f.output, "submitted");
+    } else f.output = { prompt: "submitted" };
+    ui.sync();
+    const save = f.api.saveH3Prompt; let release, entered;
+    const received = new Promise(resolve => { entered = resolve; });
+    f.api.saveH3Prompt = async (...args) => {
+      const response = await save(...args); entered(response);
+      await new Promise(resolve => { release = resolve; }); return response;
+    };
+    const pending = ui.saveCurrent(operation === "save-as-new");
+    const receipt = await received;
+    f.output = markOutputManuallyEdited(f.output, "later draft"); ui.rememberCurrent();
+    f.context.generationId = "G2"; f.output = { prompt: "replacement" }; await ui.load();
+    const replacement = f.output, notificationCount = f.notifications.length;
+    release(); await pending;
+    assert.equal(f.output, replacement); assert.equal(f.output.savedPromptTarget, undefined);
+    assert.equal(f.notifications.length, notificationCount);
+    f.context.generationId = "G1"; f.output = null; await ui.load();
+    const saved = receipt.prompts.find(item => item.id === receipt.activeSavedPromptId);
+    assert.equal(f.output.prompt, "later draft");
+    assert.equal(f.output.savedPromptTarget.id, saved.id);
+    assert.equal(f.output.savedPromptTarget.expectedSha256, saved.sha256);
+    f.api.saveH3Prompt = save; await ui.saveCurrent();
+    assert.equal(f.library("G1").prompts.find(item => item.id === saved.id).prompt, "later draft");
+    if (operation === "save-as-new") assert.equal(f.library("G1").prompts[0].prompt, "original");
+    assert.doesNotMatch(f.notifications.at(-1), /Could not save/);
+  });
+}
+
+test("returning before a late Save receipt settles only the remembered candidate", async () => {
+  const f = fixture(), ui = f.mount(); await ui.load();
+  f.output = { prompt: "original" }; ui.sync(); await ui.saveCurrent();
+  f.output = markOutputManuallyEdited(f.output, "submitted");
+  const save = f.api.saveH3Prompt; let release, entered;
+  const received = new Promise(resolve => { entered = resolve; });
+  f.api.saveH3Prompt = async (...args) => { const response = await save(...args); entered(response); await new Promise(resolve => { release = resolve; }); return response; };
+  const pending = ui.saveCurrent(); const receipt = await received;
+  f.output = markOutputManuallyEdited(f.output, "draft"); ui.rememberCurrent();
+  f.context.generationId = "G2"; f.output = null; await ui.load();
+  f.context.generationId = "G1"; f.output = null; await ui.load();
+  const restored = f.output, notificationCount = f.notifications.length;
+  release(); await pending;
+  assert.equal(f.output, restored); assert.equal(f.output.prompt, "draft");
+  assert.equal(f.output.savedPromptTarget.expectedSha256, receipt.prompts[0].sha256);
+  assert.equal(f.notifications.length, notificationCount);
+  f.api.saveH3Prompt = save; await ui.saveCurrent();
+  assert.equal(f.library("G1").prompts[0].prompt, "draft");
+});
+
+test("reset during a pending Save never resurrects cleared candidate memory", async () => {
+  const f = fixture(), ui = f.mount(); await ui.load();
+  f.output = { prompt: "submitted" }; ui.sync();
+  const save = f.api.saveH3Prompt; let release, entered;
+  const received = new Promise(resolve => { entered = resolve; });
+  f.api.saveH3Prompt = async (...args) => { const response = await save(...args); entered(); await new Promise(resolve => { release = resolve; }); return response; };
+  const pending = ui.saveCurrent(); await received;
+  f.output = markOutputManuallyEdited(f.output, "discarded draft"); ui.rememberCurrent();
+  ui.reset(); f.output = { prompt: "replacement" }; await ui.load({ restore: false });
+  const notificationCount = f.notifications.length; release(); await pending;
+  assert.equal(f.output.prompt, "replacement"); assert.equal(f.output.savedPromptTarget, undefined);
+  assert.equal(f.notifications.length, notificationCount);
+  f.output = null; await ui.load({ restore: false }); assert.equal(f.output, null);
 });

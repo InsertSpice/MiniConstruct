@@ -15,10 +15,11 @@ export function createReferenceAuthority({ api, getContext, getReferences, onMut
   const canonical = new Map();
   const sameContext = (before, now) => before.projectId === now.projectId && before.generationId === now.generationId
     && before.navigationTicket?.id === now.navigationTicket?.id;
-  async function synchronize() {
+  const contextKey = c => JSON.stringify([c.projectId, c.generationId, c.navigationTicket?.id]);
+  async function synchronize({ ownsMutation, onAccepted }) {
     const c = { ...getContext() };
     if (!c.saved) return;
-    const key = JSON.stringify([c.projectId, c.generationId, c.navigationTicket?.id]);
+    const key = contextKey(c);
     const references = structuredClone(getReferences());
     const assets = references.assets;
     const digests = new Map();
@@ -35,7 +36,7 @@ export function createReferenceAuthority({ api, getContext, getReferences, onMut
       }
     }
     const latest = getContext();
-    if (!sameContext(c, latest))
+    if (!sameContext(c, latest) || (ownsMutation && !ownsMutation()))
       throw new Error("The active Generation changed while saving Reference Assets. Reopen it to review the saved result.");
     if (c.projectEditFingerprint && latest.projectEditFingerprint !== c.projectEditFingerprint)
       throw new Error("Project edits changed while saving Reference Assets. Review the current Project before preparing.");
@@ -49,26 +50,29 @@ export function createReferenceAuthority({ api, getContext, getReferences, onMut
       assets, subjects: references.subjects, expectedProjectFingerprint: latest.projectFingerprint,
       ...(latest.projectEditFingerprint ? { expectedProjectEditFingerprint: latest.projectEditFingerprint } : {}),
     });
-    const now = getContext();
-    if (!sameContext(c, now))
+    onAccepted?.();
+    // Dispatch requires the original navigation ticket. A receipt can still
+    // settle a provisional edit if that exact Workspace remains mounted.
+    const ownsReceipt = ownsMutation || (() => sameContext(c, getContext()));
+    if (!ownsReceipt())
       throw new Error("The active Generation changed while saving Reference Assets. Reopen it to review the saved result.");
-    await onMutation(response, c);
-    if (!sameContext(c, getContext()))
+    await onMutation(response, c, ownsReceipt);
+    if (!ownsReceipt())
       throw new Error("The active Generation changed while saving Reference Assets. Reopen it to review the saved result.");
     canonical.clear();
     // Remember only the snapshot actually verified by this request. Edits made
     // during hashing or transport will differ on the next synchronization.
-    canonical.set(key, { digests, signature,
+    canonical.set(contextKey(getContext()), { digests, signature,
       revision: response.projectEditFingerprint || response.projectFingerprint || revision });
     return response;
   }
   return {
-    sync() {
+    sync(settlement = {}) {
       const requested = { ...getContext() };
       const result = pending.then(() => {
         if (!sameContext(requested, getContext()))
           throw new Error("The active Generation changed while saving Reference Assets. Reopen it to review the saved result.");
-        return synchronize();
+        return synchronize(settlement);
       });
       pending = result.catch(() => {});
       return result;

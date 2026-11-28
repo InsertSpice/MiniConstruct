@@ -15,7 +15,8 @@ from miniconstruct.execution import (
     control_errors, control_value,
 )
 from miniconstruct.models.workspace import AssetKind, H3Mode
-from miniconstruct.project_store import ProjectStore, ProjectStoreError, ProjectNotFoundError, GenerationNotFoundError
+from miniconstruct.project_store import (ProjectStore, ProjectStoreError, ProjectNotFoundError,
+    GenerationNotFoundError, SavedPromptConflictError, StaleProjectSnapshotError)
 from miniconstruct.execution_state import HistoryAdoptionWrite, ManualEditAdoptionWrite, SelectionWrite, SelectionStatus, SavedPromptWrite, SavedPromptStatus
 from miniconstruct.execution_state import RendererSeedSettings
 from miniconstruct.execution import StrictModel
@@ -52,6 +53,11 @@ class ExecutionRoute(APIRoute):
                 raise HTTPException(404, str(exc)) from exc
             except (ProjectNotFoundError, GenerationNotFoundError) as exc:
                 raise HTTPException(404, str(exc)) from exc
+            except SavedPromptConflictError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            except StaleProjectSnapshotError as exc:
+                detail = ({"category": exc.category, "message": str(exc)} if exc.category else str(exc))
+                raise HTTPException(409, detail) from exc
             except ProjectStoreError as exc:
                 raise HTTPException(422, str(exc)) from exc
             except InvalidBindings as exc:

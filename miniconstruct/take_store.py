@@ -210,12 +210,14 @@ class TakeStoreMixin:
         for submission in generation.render_submissions:
             if str(submission.id) == str(submission_id):
                 return submission
-        raise invalid("RenderSubmission does not belong to this Generation")
+        from miniconstruct.project_store import RenderSubmissionNotFoundError
+        raise RenderSubmissionNotFoundError("RenderSubmission does not belong to this Generation")
 
     def update_render_job(self, project_id, generation_id, submission_id, job, *, expected_job=None):
         with transaction():
             directory, manifest, generations, active, generation = self._output_context(project_id, generation_id)
             submission = self._submission(generation, submission_id)
+            # Authority is full canonical equality, not the observation comparison below.
             if expected_job is not None and submission.job != expected_job:
                 return submission.model_copy(deep=True)
             # Concurrent older polls cannot undo a terminal result or imported associations.
@@ -225,7 +227,8 @@ class TakeStoreMixin:
             discovering_outputs = (submission.job.status == job.status == "completed"
                                    and not submission.job.outputs and bool(job.outputs))
             if submission.job.status not in {"completed", "failed", "cancelled"} or discovering_outputs:
-                if submission.job == job:
+                # Keep the canonical timestamp and revision for a timestamp-only observation.
+                if submission.job.semantically_equals(job):
                     return submission.model_copy(deep=True)
                 updated = submission.model_copy(update={"job": job}, deep=True)
                 generation.render_submissions[generation.render_submissions.index(submission)] = updated

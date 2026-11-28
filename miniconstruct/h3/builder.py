@@ -261,7 +261,7 @@ def _reference_semantics(workspace: Workspace, supports_vision: bool | None, nar
         example_subject, example_picture = example_pair or ("Subject N", "Picture N")
         lines.extend([
             f"Ref2VA identity-only Picture syntax: put each mapped <Picture N> token in the SAME <Subject N> definition sentence that starts with '<Subject N> is'. GOOD: '<{example_subject}> is Alice, the woman shown in <{example_picture}>, with ...'. BAD: '<{example_subject}> is Alice...' followed by '<{example_picture}> is the identity reference for <{example_subject}>.' Do not create a standalone <Picture N> definition or retention_analysis line just because the Picture supplies identity; identity-only Pictures get no retention line. A standalone Picture record and retention line are allowed when the canonical Reference Asset role independently tracks a frame, composition, or storyboard target. Do not preserve a Reference Sheet's grid, panels, labels, or layout unless that independent role requests it. This provenance rule does not determine wardrobe; follow the configured role, fidelity, wardrobe, Notes, and Creative Request authority.",
-            "retention_analysis lists only shots where the Subject is visibly in-frame; off-screen mentions do not count. Use canonical <Subject N> labels for visibly present referenced Subjects in each shot.",
+            "Work out detailed_description shot by shot first. In the final output, keep the official section order and use the shot descriptions to check retention_analysis. The appears-in list in retention_analysis lists only shots where the Subject is visibly in-frame. Every listed shot must explicitly use its established <Subject N> label, including for recognizable environments, objects, reflections, or partially framed Subjects. Use the label where it binds the visible detail, without changing composition. Names, pronouns, asset labels and speaker IDs alone do not bind a Subject. Leave off-screen speech and mentions out of the appears-in list. Keep the official retention relationship and its meaning.",
         ])
     mapping = narrative_mapping(local_narrative_subjects(workspace, narrative_subjects))
     if mapping:
@@ -372,13 +372,19 @@ Explicit storyboard_composition, first_frame_anchor, keyframe_anchor, last_frame
 
 def _mode_guidance(workspace: Workspace) -> str:
     duration = f"{workspace.duration_seconds:.2f}"
+    timeline_duration = str(workspace.duration_seconds).removesuffix(".0")
     final_shot = workspace.shots or "N (the actual final shot)"
     lines = [
         f"Selected mode: {workspace.mode.value}.",
         f"Target/effective duration: {duration} seconds.",
         f"Shot count: {workspace.shots if workspace.shots is not None else 'auto; choose a positive count suited to the request'}.",
         f"Aspect ratio guidance: {workspace.aspect_ratio}.",
-        "Shot 1 has no timestamp. Every later shot begins at a strictly increasing timestamp within the target duration.",
+        f"The selected {timeline_duration}-second duration is a hard endpoint. [Shot 1] starts at zero with no timestamp. "
+        "Write later headers as [Shot N] At MM:SS.mmm, with each cut strictly after the previous start and strictly "
+        "before the endpoint. Each cut ends the previous shot and starts the next. The final shot runs to the "
+        "configured endpoint. Use cut-time headers only, with positive time for every shot and no separate ranges. "
+        "Budget the full timeline before drafting, especially for montages. Vary shot lengths to suit the action "
+        "and verify that every cut and timed ending fits the selected duration before returning the prompt.",
     ]
     if workspace.mode == H3Mode.I2VA and workspace._native_i2va:
         lines.append(

@@ -3,21 +3,21 @@ import test from "node:test";
 import { readFile } from "node:fs/promises";
 import { runInNewContext } from "node:vm";
 import { availableSubjects, createSubject, defaultSubjectIdentity, materializeSubject } from "../../web/js/subject-identity.js";
-import { Element } from "./support/dom.mjs";
+import { classifyAssetFile } from "../../web/js/media-assets.js";
+import { createNavigationAuthority } from "../../web/js/navigation-authority.js";
 
 const app = await readFile(new URL("../../web/js/app.js", import.meta.url), "utf8");
 const functionSource = name => app.match(new RegExp(`(?:async )?function ${name}\\([^\\n]*\\) \\{[\\s\\S]*?\\n\\}`))?.[0];
-const production = ["defaultImageRole", "createAssetFromFile", "ingestAssetFiles"].map(functionSource).join("\n");
+const production = ["captureAssetIngestionContext", "defaultImageRole", "createAssetFromFile", "ingestAssetFiles"].map(functionSource).join("\n");
 
 function ingestionContext({ mode = "Ref2VA", subjects = [], sequence = null, assets = [], processImage = async () => ({ data_url: "data:image/jpeg;base64,AA==", width: 1, height: 1 }) } = {}) {
   const state = { mode, currentProjectId: "project-a", activeGenerationId: "generation-a", projectSequence: sequence,
-    subjects: structuredClone(subjects), assets: structuredClone(assets), nextSubjectNumber: 1,
-    pendingAssetKind: null, pendingAssetSubjectId: null, reattachId: null };
+    subjects: structuredClone(subjects), assets: structuredClone(assets), nextSubjectNumber: 1 };
   const context = {
     state, roleCatalog: { image: [["general_visual", "General visual"], ["first_frame_anchor", "First frame"], ["last_frame_anchor", "Last frame"], ["subject_identity", "Subject identity"]], video: [["video", "Video"]], audio: [["audio", "Audio"]] },
     uid: (() => { let n = 0; return () => `asset-${++n}`; })(), defaultSubjectIdentity,
-    processImage, readMediaReference: async (file, kind) => ({ filename: file.name, kind, mimeType: file.type, mediaPayload: { name: file.name } }),
-    readDuration: async () => null, classifyAssetFile: file => file.type.startsWith("image/") ? "image" : file.type.startsWith("video/") ? "video" : file.type.startsWith("audio/") ? "audio" : null,
+    processImage, readMediaReference: async (file, { mimeType }) => ({ filename: file.name, mimeType, mediaPayload: { name: file.name } }),
+    readDuration: async () => null, classifyAssetFile, navigationAuthority: createNavigationAuthority(),
     replacePicture: () => ({}), availableSubjects, materializeSubject,
     createSubject, normalizeSubjectIdentity: value => value || { subjectId: null },
     isSubjectIdentityAsset: asset => asset.kind === "image" && asset.role === "subject_identity",
@@ -63,7 +63,25 @@ test("a Subject removed while image processing is pending rejects the drop witho
   await pending;
   assert.deepEqual(context.state.assets, []);
   assert.deepEqual(context.state.subjects, []);
-  assert.match(context.toasts[0], /Unsupported or incompatible/);
+  assert.match(context.toasts[0], /attachment target is no longer available/);
+});
+
+test("Subject reordering during a drop preserves the explicitly targeted UUID for every Picture", async () => {
+  let finish, first = true;
+  const image = { data_url: "data:image/jpeg;base64,AA==", width: 1, height: 1 };
+  const subjects = [{ id: "subject-a", number: 1 }, { id: "subject-b", number: 2 }];
+  const context = ingestionContext({ subjects, processImage: () => {
+    if (!first) return image;
+    first = false;
+    return new Promise(resolve => { finish = resolve; });
+  } });
+  const files = [file("front.png"), file("side.png")];
+  const pending = runInNewContext(`${production}; ingestAssetFiles(files, null, null, null, "subject-a")`, { ...context, files });
+  context.state.subjects.reverse();
+  finish(image);
+  await pending;
+  assert.deepEqual(context.state.assets.map(asset => asset.subjectIdentity.subjectId), ["subject-a", "subject-a"]);
+  assert.deepEqual(context.state.subjects, [subjects[1], subjects[0]]);
 });
 
 test("Ref2VA Video and Audio retain their media kinds when dropped on a Subject group", async () => {

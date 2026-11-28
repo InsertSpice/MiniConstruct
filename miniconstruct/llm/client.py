@@ -13,6 +13,10 @@ from miniconstruct.llm.compatibility import DIRECT_OUTPUT_INSTRUCTION, build_gen
 from miniconstruct.llm.diagnostics import safe_usage
 
 
+# Private compatibility-classifier input, never a public diagnostic.
+_HTTP_ERROR_PREFIX_BYTES = 500
+
+
 class LLMBackendError(RuntimeError):
     def __init__(self, message: str, status_code: int = 502, upstream_status: int | None = None,
                  *, category: str = "provider_error", safe_message: str | None = None,
@@ -21,7 +25,8 @@ class LLMBackendError(RuntimeError):
         self.status_code = status_code
         self.upstream_status = upstream_status
         self.category = category
-        self.safe_message = safe_message or (message if category.startswith("story_") else "The LLM request failed.")
+        local_validation = category.startswith("story_") or category in {"planning_validation", "continuation_response"}
+        self.safe_message = safe_message or (message if local_validation else "The LLM request failed.")
         self.raw_response = raw_response
         self.raw_response_visible = raw_response_visible
 
@@ -74,6 +79,7 @@ class ReasoningSplitter:
 
 class OpenAICompatibleClient:
     _unsupported_seed_endpoints: set[tuple[str, str]] = set()
+    _strict_generation = False
 
     def __init__(self, settings: LLMSettings, transport: httpx.AsyncBaseTransport | None = None) -> None:
         self.settings = settings
@@ -87,7 +93,9 @@ class OpenAICompatibleClient:
             transport=transport,
         )
         self._seed_endpoint_key = (settings.endpoint.base_url, settings.selected_model_id)
-        self._seed_known_unsupported = self._seed_endpoint_key in self._unsupported_seed_endpoints
+        self._seed_known_unsupported = (
+            not self._strict_generation and self._seed_endpoint_key in self._unsupported_seed_endpoints
+        )
         self.seed_known_unsupported = self._seed_known_unsupported
         self.seed_unsupported = False
         self.effective_seed: int | None = None if self._seed_known_unsupported else settings.seed
@@ -108,20 +116,14 @@ class OpenAICompatibleClient:
             data = response.json()
             if not isinstance(data, dict):
                 raise ValueError("response is not a JSON object")
+            _raise_reported_error(data)
             return data
         except httpx.TimeoutException as exc:
             kind = type(exc).__name__
             message = f"The LLM endpoint timed out ({kind}; timeoutSeconds={self.settings.timeout_seconds:g})."
             raise LLMBackendError(message, 504, category="provider_timeout", safe_message=message) from exc
         except httpx.HTTPStatusError as exc:
-            detail = exc.response.text[:500]
-            raise LLMBackendError(
-                f"LLM endpoint returned HTTP {exc.response.status_code}: {detail}",
-                502,
-                upstream_status=exc.response.status_code,
-                category="provider_http",
-                safe_message=f"LLM endpoint returned HTTP {exc.response.status_code}.",
-            ) from exc
+            raise _provider_http_error(exc.response.status_code, exc.response.text[:500]) from exc
         except httpx.RequestError as exc:
             raise LLMBackendError(f"Could not use the LLM endpoint: {exc}", 502,
                                   category="provider_connection",
@@ -135,7 +137,8 @@ class OpenAICompatibleClient:
         data = await self._request("GET", "models")
         items = data.get("data")
         if not isinstance(items, list):
-            raise LLMBackendError("Model-list response does not contain a data array.")
+            message = "Model-list response does not contain a data array."
+            raise LLMBackendError(message, category="provider_response", safe_message=message)
         return sorted({item["id"] for item in items if isinstance(item, dict) and isinstance(item.get("id"), str)})
 
     async def test_connection(self) -> dict[str, Any]:
@@ -153,7 +156,8 @@ class OpenAICompatibleClient:
         if not self.settings.selected_model_id.strip():
             raise LLMBackendError("A model ID is required.", 400, category="request",
                                   safe_message="A model ID is required.")
-        include_seed = not self._seed_known_unsupported
+        include_seed = self._strict_generation or not self._seed_known_unsupported
+        allow_retries = allow_retries and not self._strict_generation
         include_optional = True
         seed_fallback_used = False
         optional_fallback_used = False
@@ -255,7 +259,8 @@ class OpenAICompatibleClient:
         timeout: httpx.Timeout | float | None = None,
     ) -> AsyncIterator[LLMStreamEvent]:
         if not self.settings.selected_model_id.strip():
-            raise LLMBackendError("A model ID is required.", 400)
+            raise LLMBackendError("A model ID is required.", 400, category="request",
+                                  safe_message="A model ID is required.")
         request_timeout: httpx.Timeout
         if timeout is None:
             request_timeout = httpx.Timeout(connect=10.0, write=30.0, read=None, pool=10.0)
@@ -264,7 +269,7 @@ class OpenAICompatibleClient:
         else:
             request_timeout = httpx.Timeout(timeout)
         try:
-            include_seed = not self._seed_known_unsupported
+            include_seed = self._strict_generation or not self._seed_known_unsupported
             include_optional = True
             seed_fallback_used = False
             optional_fallback_used = False
@@ -284,15 +289,11 @@ class OpenAICompatibleClient:
                     "POST", "chat/completions", json=payload, timeout=request_timeout,
                 ) as response:
                     if response.is_error:
-                        detail = (await response.aread()).decode(errors="replace")[:500]
-                        error = LLMBackendError(
-                            f"LLM endpoint returned HTTP {response.status_code}: {detail}",
-                            502,
-                            upstream_status=response.status_code,
-                            category="provider_http",
-                            safe_message=f"LLM endpoint returned HTTP {response.status_code}.",
+                        error = _provider_http_error(
+                            response.status_code, await _read_http_error_prefix(response),
                         )
-                        if not seed_fallback_used and _is_seed_rejection(error, optional):
+                        if (not self._strict_generation and not seed_fallback_used
+                                and _is_seed_rejection(error, optional)):
                             include_seed = False
                             seed_fallback_used = True
                             self.seed_unsupported = True
@@ -300,7 +301,8 @@ class OpenAICompatibleClient:
                             self._unsupported_seed_endpoints.add(self._seed_endpoint_key)
                             yield LLMStreamEvent("seed_unsupported")
                             continue
-                        if not optional_fallback_used and _is_optional_compatibility_rejection(error, optional):
+                        if (not self._strict_generation and not optional_fallback_used
+                                and _is_optional_compatibility_rejection(error, optional)):
                             include_optional = False
                             optional_fallback_used = True
                             self.compatibility_fallback = True
@@ -353,6 +355,37 @@ class OpenAICompatibleClient:
             raise LLMBackendError(message, 502, category="provider_connection", safe_message=message) from exc
 
 
+def _provider_http_error(status: int, detail: str) -> LLMBackendError:
+    message = f"LLM endpoint returned HTTP {status}."
+    return LLMBackendError(
+        f"LLM endpoint returned HTTP {status}: {detail}",
+        upstream_status=status, category="provider_http", safe_message=message,
+    )
+
+
+async def _read_http_error_prefix(response: httpx.Response) -> str:
+    """Retain at most 500 decoded-body bytes; HTTPX supplies whole chunks."""
+    prefix = bytearray()
+    async for chunk in response.aiter_bytes():
+        prefix.extend(chunk[:_HTTP_ERROR_PREFIX_BYTES - len(prefix)])
+        if len(prefix) == _HTTP_ERROR_PREFIX_BYTES:
+            break
+    return prefix.decode("utf-8", errors="replace")
+
+
+def _raise_reported_error(data: dict[str, Any]) -> None:
+    """Recognize an OpenAI-compatible error object, not an arbitrary error key."""
+    error = data.get("error")
+    if not isinstance(error, dict):
+        return
+    labels = (error.get(key) for key in ("message", "code", "type"))
+    if not (any(isinstance(label, str) and label.strip() for label in labels)
+            or type(error.get("code")) is int):
+        return
+    message = "The LLM provider reported an error in its response."
+    raise LLMBackendError(message, category="provider_reported", safe_message=message)
+
+
 def _is_seed_rejection(error: LLMBackendError, optional_fields: set[str]) -> bool:
     """Only retry a seed-bearing request when the backend identifies seed itself."""
     if "seed" not in optional_fields or error.upstream_status not in {400, 422}:
@@ -389,6 +422,7 @@ def _decode_sse_data(
         return [], False
     if not isinstance(data, dict):
         return [], False
+    _raise_reported_error(data)
     events: list[LLMStreamEvent] = []
     usage = safe_usage(data.get("usage"))
     if usage:
@@ -424,6 +458,7 @@ def _decode_json_response(data: Any, splitter: ReasoningSplitter) -> list[LLMStr
             category="provider_response",
             safe_message="Malformed JSON response from the LLM endpoint.",
         )
+    _raise_reported_error(data)
     choices = data.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         raise LLMBackendError(

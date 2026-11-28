@@ -251,5 +251,7 @@ performed during implementation.
 
 ## Verification and implementation report
 
-See [implementation report](i2va-native-only-implementation-report.md) for changed
-files, regression coverage, final suite results, limitations and Git status.
+See [native setup and verification](i2v-hyperflow-native-only-setup.md) for the
+maintained setup steps and validation guidance. Historical validation dates and
+results above describe the earlier manual checks; they do not imply a new renderer
+validation run.

@@ -938,7 +938,7 @@ test("LLM instruction preview selects path inside its dialog and defaults to cur
   assert.match(html, /value="one_shot">Main Prompt instructions/);
   assert.match(html, /value="story">Story instructions/);
   assert.match(app, /const authoringPath = current\?\.authoringPath \|\| "one_shot"/);
-  assert.match(app, /api\.assemble\(buildGenerateRequest\(authoringPath\)\)/);
+  assert.match(app, /const generateRequest = buildGenerateRequest\(authoringPath\);[\s\S]*?const result = await api\.assemble\(generateRequest\);/);
   assert.ok(app.includes('$("#instructions-path").addEventListener("change"'));
 });
 

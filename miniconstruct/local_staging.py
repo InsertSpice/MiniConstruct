@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import stat
 
+from miniconstruct.filesystem_safety import is_link_or_reparse, opened_path
 from miniconstruct.send_timing import count
 
 
@@ -35,29 +36,6 @@ def input_status(value):
         return {"status": "warning", "message": FALLBACK}
 
 
-def opened_path(stream):
-    """Resolve the opened Windows handle, including junction/reparse redirection."""
-    if os.name == "nt":
-        import ctypes
-        from ctypes import wintypes
-        import msvcrt
-        function = ctypes.WinDLL("kernel32", use_last_error=True).GetFinalPathNameByHandleW
-        function.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
-        function.restype = wintypes.DWORD
-        buffer = ctypes.create_unicode_buffer(32768)
-        length = function(msvcrt.get_osfhandle(stream.fileno()), buffer, len(buffer), 0)
-        if not length or length >= len(buffer):
-            raise OSError("Cannot resolve staged file handle")
-        value = buffer.value
-        if value.startswith("\\\\?\\UNC\\"):
-            value = "\\\\" + value[8:]
-        elif value.startswith("\\\\?\\"):
-            value = value[4:]
-        return Path(value)
-    # On Linux, the open handle rather than a subsequently replaced pathname.
-    return Path(os.readlink(f"/proc/self/fd/{stream.fileno()}"))
-
-
 def verify_local(root, filename, digest, size):
     """None means unsafe/unavailable mapping; False means known missing/changed bytes.
 
@@ -73,7 +51,7 @@ def verify_local(root, filename, digest, size):
         for component in filename.split("/"):
             path = path / component
             info = path.lstat()
-            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            if is_link_or_reparse(info):
                 return None
         if not stat.S_ISREG(info.st_mode):
             return None

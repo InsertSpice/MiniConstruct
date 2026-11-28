@@ -1267,6 +1267,45 @@ test("Retry confirms, blocks a double click, and watches only the new submission
   t.ui.dispose();
 });
 
+for (const ownership of ["current", "reset", "navigation"]) {
+  test(`Retry without a local record shows acceptance only in its owning context (${ownership})`, async () => {
+    const s = setup({ confirmRetry: () => true });
+    s.states.get("one").renderSubmissions.push({ id: "failed", comfyPromptId: "original",
+      createdAt: new Date().toISOString(), job: { status: "failed", outputs: [] } });
+    let release;
+    const attempts = [], watched = [];
+    s.api.retryRenderSubmission = (p, g, id) => new Promise(resolve => { attempts.push([p, g, id]); release = resolve; });
+    s.api.watchRenderSubmission = (...args) => { watched.push(args); return { close() {} }; };
+    await s.ui.refresh();
+    const pending = s.find("retry-failed").emit("click");
+    if (ownership === "reset") {
+      s.states.get("one").renderSubmissions = [];
+      s.ui.reset();
+    } else if (ownership === "navigation") {
+      // A new navigation ticket also protects a return to the same Generation.
+      s.context.navigationTicket = { id: "new-navigation" };
+      await s.ui.refresh();
+    }
+    const reads = s.reads.length, mutations = s.mutations.length;
+    release({ submitted: true, promptId: "accepted-prompt", renderSubmissionId: null,
+      provenanceWarning: "Local Project provenance was cleared or is unavailable." });
+    await pending;
+    assert.deepEqual(attempts, [["project", "one", "failed"]]);
+    assert.deepEqual(watched, []);
+    assert.equal(s.reads.length, reads);
+    assert.equal(s.mutations.length, mutations + (ownership === "current" ? 1 : 0));
+    assert.doesNotMatch(s.root.textContent, /Submission status is unknown/);
+    if (ownership === "current") {
+      assert.match(s.root.textContent, /Queued in ComfyUI\. Prompt ID: accepted-prompt/);
+      assert.match(s.root.textContent, /provenance was cleared or is unavailable/);
+    } else {
+      assert.doesNotMatch(s.root.textContent, /accepted-prompt|provenance was cleared/);
+    }
+    if (ownership === "reset") assert.equal(s.root.querySelector("#takes-retry-failed"), null);
+    s.ui.dispose();
+  });
+}
+
 test("Retry records a new queued submission without replacing an occupied observer", async () => {
   const s = liveSetup({ confirmRetry: () => true });
   s.states.get("one").renderSubmissions.push({ id: "failed", comfyPromptId: "prompt-failed",

@@ -6,7 +6,8 @@
   "exclude": {
     "benchmarks/send-*.json": "recorded benchmark execution results, not reusable cases",
     "docs/saved-profile-32-regression.md": "machine-local Profile identity and saved Project diagnosis",
-    "docs/release-audit-2026-10-28.md": "maintainer audit contains local repository identity"
+    "docs/release-audit-2026-10-28.md": "maintainer audit contains local repository identity",
+	"docs/MiniConstruct-Codebase-Audit.md": "internal engineering audit and remediation tracking contains local repository identity"
   },
   "copy": {
     "LICENSE": "files/LICENSE",
@@ -123,13 +124,5 @@
   },
   "strip_png_metadata": {
     "benchmarks/environment-consistency/assets/anime-bedroom.png": "1d926e21e663c1b3de53ba216c16d2175b1e5735aa134d894d1f34aeb257ecbe"
-  },
-  "reviewed_readme_replacement": {
-    "path": "README.md",
-    "version": "0.5.1",
-    "base": "0723b1335f5f02a805b564655230352dfbd162a2",
-    "previous_tag_commit": "de5a2a8329d3333c49dabd345e61d9a68daba0b6",
-    "public_sha256": "89cca8e6f8b69eb2c1d9f9800f8d5112c76820294db62688fd9f0fa147a3c6f8",
-    "replacement_sha256": "94431ede54b5873091d3f97c5e9b3a61b9eba3de42c8b21a92da596209a18f11"
   }
 }

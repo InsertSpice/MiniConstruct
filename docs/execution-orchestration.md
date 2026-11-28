@@ -240,11 +240,13 @@ reachability, retaining blobs referenced by surviving canonical records. A locke
 file may remain as a harmless orphan after commit, without resurrecting metadata.
 This is not an arbitrary sweep of pre-existing orphan/reserved files.
 
-An in-process reset epoch prevents a Send already awaiting ComfyUI from republishing
-old Project provenance after Clear. If ComfyUI accepted that job, the existing
-truthful acceptance/provenance-warning response remains; MiniConstruct does not
-cancel or delete renderer-owned data. Reconciliation and observation writes also
-require their still-owned canonical Submission/Take.
+An in-process reset epoch prevents an in-flight Send from republishing old
+RenderSubmissions after Clear. Native continuation recording also requires its
+parent RenderSubmission to still exist. When Clear wins between those writes,
+the accepted receipt carries the Prompt ID and a provenance warning with no
+local record IDs or pre-clear Project revision. An already accepted ComfyUI job
+can continue running after Clear. Reconciliation and observation writes require
+their still-owned canonical Submission/Take.
 
 Browser adoption clears generated candidates/validation, preparation receipts,
 native/Take/observation inspection, live watcher/socket and preview URLs, then loads
@@ -363,9 +365,22 @@ The final locks extend through `/prompt` acceptance to close the former validati
 race. They never span bulk uploads or content-addressed Reference file hashing. Since
 the existing lock is shared across Projects, a slow `/prompt` response can block other
 canonical mutations and queue dispatches until its existing timeout. This is a deliberate
-correctness limit, not a throughput optimization or new scheduling system. Submission
-and native recording retain their canonical transactions, generated-state reset epoch,
-and accepted-but-bookkeeping-failed receipt. An ambiguous response is never retried.
+correctness limit. Ordinary Project Save now waits in a FastAPI worker (AUD-012),
+so that wait no longer stalls the ASGI event loop; mixed renderer reconciliation
+still has synchronous Project work on its async path. A lost Save response after
+disconnect does not establish rollback: a started transaction can finish normally.
+A definitive ComfyUI acknowledgement yields a receipt with
+`submitted: true` and the exact Prompt ID and queue number when available. The
+RenderSubmission and native continuation execution are recorded separately. A
+receipt can carry the RenderSubmission ID and a provenance warning when the
+native write fails and the parent is still available. If local submission
+persistence or availability cannot be confirmed, the receipt omits local record
+IDs and Project revision values. Acceptance alone does not establish native
+lineage or make a pending attempt eligible for use as a predecessor.
+
+An ambiguous transport or acknowledgement failure leaves submission status
+unknown. Check ComfyUI before another Send. MiniConstruct never automatically
+resends after a local recording failure or an unknown submission result.
 
 Uploads remain content-addressed and deduplicated within one Send. A bounded in-memory
 receipt index (512 locations) now supports cross-Send reuse, scoped to the complete
@@ -1120,7 +1135,32 @@ prompt available for correction, Repair or exact execution.
 You can generate before saving, then save and select that result. If its source
 fingerprint differs from current saved authoring, explicit selection records it
 as `manual_edit` provenance while preserving prompt bytes. The existing
-`validate_workspace_prompt` remains the Format Audit authority.
+`validate_workspace_prompt` is shared by generation and Format Audit. Audits use the
+effective, numbered Reference set after Visual Handoff and routing. Saved Story
+audits use the named saved Generation, not live browser controls. Saved one-shot
+audits keep live mode, duration, shot count, References and Subjects, while using
+saved Exact Dialogue and Sequence Language. Unsaved audits use the submitted
+inputs. Legacy clients that omit Subject mappings still get standalone
+identity-Picture checks and a warning that mapped-citation checks were skipped
+where the mapping was unavailable.
+
+Each authored dialogue turn needs a distinct exact block in authored order.
+Missing or stale translated Spoken Output skips exact-payload comparisons with
+a warning; target-language tag, structure and provenance checks still run.
+Format Audit, Revision and Repair do not translate. Revision and Repair project
+current Spoken Output after their existing saved Story/live one-shot, Visual
+Handoff and routing resolution, and use it consistently in writer context and
+original/candidate validation. A missing or stale resolution leaves both operations
+available with the same warning; the writer receives no unavailable exact spoken
+authority and is instructed to preserve existing words. Unlike Revision's explicit
+Apply, successful Repair can be adopted immediately: deterministic and model-assisted
+candidates must therefore preserve the existing literal spoken payload sequence,
+including repeated utterances and punctuation. Clear tag/markup fixes are allowed;
+ambiguous malformed dialogue is left unresolved for manual correction. Neither the
+projected Workspace nor Story context is persisted. The Instructions preview (`POST /api/assemble`)
+also never translates or saves dialogue: it returns HTTP 409 with refresh
+guidance if required Spoken Output is unavailable. The browser's Translate /
+Refresh Spoken Output flow can resolve it before requesting the preview.
 The existing FL2VA validator had contradictory bare-label and required-alignment
 checks. The shared validator now exempts only its required alignment Picture tokens;
 body labels, duration and final-shot checks remain enforced, as do the guides.
@@ -1179,7 +1219,7 @@ Reading v1/v2/v3 sidecars adapts to v4 in memory without rewriting the file. Eac
 - `POST .../saved-prompt/{promptId}/load`: set the active pointer for an owned entry, without execution adoption.
 - `DELETE .../saved-prompt/{promptId}`: delete only that snapshot; clear the pointer if it was active.
 
-The compact Saved H3 Prompts panel uses one ordinary dropdown, concise Save N/time/path/source options, a selected-entry detail preview, and matching Load/Delete buttons. The prompt action row exposes adjacent **Save H3 Prompt** and **Save As New** buttons with explicit “Updated Save N” / “Saved as Save N” outcomes. Selection is inspection only; Load asks before discarding unsaved visible text. Save/Save As New/Load never select execution text. The persisted `activeSavedPromptId` is restore authority, separate from the transient candidate's `savedPromptTarget = {key: projectId/generationId, id}`. Only successful saves, explicit Load, or restoration of that exact saved entry establish an edit target. New Generate/Regenerate candidates lack a target; manual edits, applied Revisions, Repair Format and Format Audit preserve it. Returning to a Generation restores its newer in-memory candidate (including its own target or lack of target) before the persisted active entry. Restored saved text is a `manual_edit` candidate without fabricated model provenance. Deleting a target clears its edit authority while leaving visible text/execution selection unchanged; no replacement is automatically loaded. Reset clears candidate memory/targets and honors the existing library keep/clear policy.
+The compact Saved H3 Prompts panel uses one ordinary dropdown, concise Save N/time/path/source options, a selected-entry detail preview, and matching Load/Delete buttons. The prompt action row exposes adjacent **Save H3 Prompt** and **Save As New** buttons with explicit “Updated Save N” / “Saved as Save N” outcomes. Selection is inspection only; Load asks before discarding unsaved visible text. Save/Save As New/Load never select execution text. The persisted `activeSavedPromptId` is restore authority, separate from the transient candidate's `savedPromptTarget = {key: projectId/generationId, id, expectedSha256}`. Only successful saves, explicit Load, or restoration of that exact saved entry establish an edit target. New Generate/Regenerate candidates lack a target; manual edits, applied Revisions, Repair Format and Format Audit preserve it. Returning to a Generation restores its newer in-memory candidate (including its own target or lack of target) before the persisted active entry. Restored saved text is a `manual_edit` candidate without fabricated model provenance. Deleting a target clears its edit authority while leaving visible text/execution selection unchanged; no replacement is automatically loaded. Reset clears candidate memory/targets and honors the existing library keep/clear policy.
 
 Full copy Save As remaps library ownership onto corresponding copied Generation UUIDs, retaining saved prompt IDs/numbers and active pointers; restored candidates acquire a target scoped to the destination Project/Generation. New, duplicate and Story-created Generations start empty. Generation deletion removes its library. Portable active-Workspace export excludes the execution sidecar, including saved prompts and selected execution prompts. F3 has no IndexedDB dependency.
 
@@ -1375,11 +1415,12 @@ Empty files and mismatched media-kind/MIME prefixes are rejected with useful err
 The MIME declaration is not codec validation: files are not decoded or analyzed by
 the server. Filenames never select a server path or shell command.
 
-Unsaved uploads live in `.media-uploads` under the configured Projects root. They
-are temporary transfer staging, not canonical shared media storage. Files older
-than 24 hours are removed on subsequent uploads; reattach if an unsaved upload has
-expired. Failed uploads clean up immediately where practical. Save promptly to
-establish durable Project authority. Saving copies bytes into:
+Unsaved uploads live in `.media-uploads` under the configured Projects root. This
+must be an ordinary directory, not a symlink or junction. Later uploads remove
+only inactive, verified payload/metadata pairs with both files older than 24
+hours. Unrelated files and ambiguous leftovers are left alone. Failed uploads
+clean up their own files where practical. Reattach an expired upload; Save promptly
+to establish durable Project authority. Saving copies the verified bytes into:
 
 - `assets/pictures/<sha256>.<existing-image-extension>`
 - `assets/audio/<sha256>.bin`
@@ -1689,7 +1730,7 @@ F2a adds a transient **Project-scoped foreground Live Render Preview** between P
 
 The normal Project/Sequence response contains Generation identities/order but only the edited Generation's outputs. `GET /api/projects/{projectId}/foreground-renders` supplies a bounded discovery model: `candidate` is the best canonical active Project submission; optional `generationId` plus `submissionId` identify `watched`, including terminal truth. At most two rows contain Generation UUID/Sequence number, submission UUID, human send number, exact prompt UUID, createdAt and canonical job status. Send numbering includes terminal history and matches the existing chronological labels. The default summary reads canonical state under the existing transaction lock without contacting ComfyUI or writing files.
 
-The same endpoint's optional `refresh=true` performs renderer-read-only discovery before ranking. One pass reads bounded `/queue` metadata from at most four recorded Connections in parallel (10-second bounds), matches only exact recorded prompt IDs, and confirms at most three candidate/watched or unresolved historical jobs not already established active by that fresh queue response, each bounded to 10 seconds. Positive exact queued/running identity is sufficient for active observation; redundant `/api/jobs` or history confirmation cannot delay an already-established running candidate. Queue status changes are published together in one guarded Project commit. Queue absence remains unknown and still requires exact confirmation, including terminal truth for a retained explicit watcher. Exact terminal results also apply the existing associated native-attempt availability lifecycle; acceptance remains explicit. Discovery never downloads outputs or invokes renderer actions. A returned `discoveryCursor` rotates recorded Connections on the next poll so Projects with more Connections are progressively checked. The existing exact history fallback also checks `/queue` for running/queued truth on older ComfyUI servers without `/api/jobs`. Concurrent older status responses cannot overwrite a newer job snapshot. Candidate rows and revision metadata come from the same locked snapshot, and the browser rejects older candidate snapshots. An outage returns a safe transient `discoveryError` and retains active truth; ordinary foreground polling continues. No graph, credentials or renderer URLs are returned.
+The same endpoint's optional `refresh=true` performs renderer-read-only discovery before ranking. One pass reads bounded `/queue` metadata from at most four recorded Connections in parallel (10-second bounds), matches only exact recorded prompt IDs, and confirms at most three candidate/watched or unresolved historical jobs not already established active by that fresh queue response, each bounded to 10 seconds. Positive exact queued/running identity is sufficient for active observation; redundant `/api/jobs` or history confirmation cannot delay an already-established running candidate. Queue status changes are published together in one guarded Project commit. Queue absence remains unknown and still requires exact confirmation, including terminal truth for a retained explicit watcher. Exact terminal results also apply the existing associated native-attempt availability lifecycle; acceptance remains explicit. Discovery never downloads outputs or invokes renderer actions. A returned transient `discoveryCursor` advances the pass for the next poll. It rotates up to four Connection queue reads and independently rotates background exact checks across all recorded Connections; explicit watcher and foreground candidate checks retain priority. A fresh positive queue observation avoids an exact check in that pass. The cursor is advisory and is not saved in the Project manifest. The existing exact history fallback also checks `/queue` for running/queued truth on older ComfyUI servers without `/api/jobs`. Concurrent older status responses cannot overwrite a newer job snapshot. Candidate rows and revision metadata come from the same locked snapshot, and the browser rejects older candidate snapshots. An outage returns a safe transient `discoveryError` and retains active truth; ordinary foreground polling continues. No graph, credentials or renderer URLs are returned.
 
 Each refresh starts local output/selection reads alongside refreshed foreground discovery. Discovery selects or reconnects the observer before waiting for those local reads or the sequential visible/offscreen history reconciliation batch. The same mounted 15-second cadence remains armed during a slow history request: a tick refreshes only foreground discovery/observation while the original history batch continues. Same-context in-flight foreground refreshes are coalesced; a tick never starts a duplicate history batch. There is one polling timer and one foreground socket, with the existing bounded reconnect backoff.
 
@@ -2192,3 +2233,5 @@ This changes diagnostic presentation only: graph construction, seed resolution,
 fingerprints, native lineage, reference staging and Send recompilation/validation are
 unchanged. Send still recompiles against saved authority, checks the expected execution
 fingerprint and revalidates after staging before transport.
+
+Saved H3 Prompt updates require the SHA-256 of the exact text loaded or last successfully saved. If another tab changes the entry, Save reports a conflict and keeps the visible draft and its original hash. Choose Load to reload the latest saved entry (confirming before discarding unsaved edits), or choose Save As New to keep the draft as a separate entry. Refreshing the list does not renew the draft’s hash. Older clients must send `expectedSha256` on updates; new saves omit it. Stale retries are rejected even if their text matches the current entry.

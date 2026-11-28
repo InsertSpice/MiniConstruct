@@ -12,6 +12,9 @@ from miniconstruct.h3.builder import (
     STORY_DIRECTING_POLICY,
 )
 from miniconstruct.models.api import RevisionRequest, RevisionSelection
+from miniconstruct.dialogue_language import (
+    inspection_spoken_output, inspection_story_context, unavailable_spoken_output_policy,
+)
 
 
 REVISION_POLICY = """You are performing one selective edit inside an existing MiniMax H3 prompt.
@@ -21,6 +24,7 @@ Preserve valid existing Subject, speaker, shot, and timeline identities unless t
 Keep each stable Subject's grouped identity references intact: a multi-view reference sheet is evidence for one Subject, never several generated people, a panel layout, or a target composition. Preserve Character Comparison / Scale relationships as relative scale and body-proportion constraints, never as a requirement to copy its side-by-side staging or camera.
 The resolved Exact Dialogue field is authoritative: preserve its spoken wording and punctuation verbatim as the payload inside <d>[Language] ...</d>. The one leading official [Language] tag is required H3 metadata, not audible text; retain or add the appropriate tag without changing the payload. Do not add translation/pronunciation notes, commentary, emotion tags, or other annotations.
 The explicit Revision Request is authoritative within the selected excerpt and may intentionally override workspace Creative Controls there.
+Keep cut times strictly increasing and below the selected duration. A corrected cut must fit between the immutable neighboring boundaries. If the selection changes a Ref2VA Subject reference, preserve the established Subject's appearance and the corresponding retention membership in the full prompt.
 Fit the replacement naturally between the immutable surrounding text. Do not create unrelated top-level sections or renumber unrelated shots."""
 
 
@@ -43,14 +47,22 @@ def validate_replacement(selection: RevisionSelection, replacement: str) -> str 
 
 
 def assemble_revision_prompt(request: RevisionRequest) -> AssembledPrompt:
-    base = assemble_prompt(request.prompt_workspace, request.llm.supports_vision, request.narrative_subjects, request.continuity_context, request.story_context)
+    workspace, spoken_available = inspection_spoken_output(request.prompt_workspace)
+    base = assemble_prompt(workspace, request.llm.supports_vision, request.narrative_subjects, request.continuity_context,
+                           inspection_story_context(request.story_context, workspace))
     layers = [
-        layer for layer in instruction_layers(request.prompt_workspace, request.llm.supports_vision, request.narrative_subjects, request.continuity_context)
+        layer for layer in instruction_layers(workspace, request.llm.supports_vision, request.narrative_subjects, request.continuity_context)
         if layer[0] != "Generation policy"
     ]
     if request.story_context is not None:
         layers.append(("Story-aware directing policy", STORY_DIRECTING_POLICY))
-    layers.append(("Selective revision policy", REVISION_POLICY))
+    policy = REVISION_POLICY
+    if not spoken_available:
+        policy = policy.replace(
+            "The resolved Exact Dialogue field is authoritative: preserve its spoken wording and punctuation verbatim as the payload inside <d>[Language] ...</d>.",
+            unavailable_spoken_output_policy(workspace),
+        )
+    layers.append(("Selective revision policy", policy))
     messages = [{"role": "system", "content": system_message_content(layers)}]
 
     original_user = base.messages[-1].get("content")

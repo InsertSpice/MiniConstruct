@@ -23,6 +23,7 @@ def _context(messages):
 
 class OfflineStressClient:
     """Deterministic provider that exercises production parsing and Apply paths."""
+    benchmark_offline_stub = True
     calls: list[dict] = []
     fail_call: int | None = None
     empty_response_call: int | None = None

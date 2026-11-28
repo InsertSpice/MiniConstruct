@@ -56,6 +56,7 @@ def source_root(tmp_path):
 
 class OfflineStoryClient:
     """Deterministic plumbing stub. It has no HTTP client or endpoint access."""
+    benchmark_offline_stub = True
     def __init__(self, transform=None, wrapper=None, *, usage=None, effective_seed=1,
                  seed_unsupported=False, seed_known_unsupported=False):
         self.transform, self.wrapper = transform, wrapper
@@ -337,7 +338,7 @@ async def test_story_benchmark_reports_zero_recorded_requests_without_traceback(
 
     assert result["status"] == "error"
     assert result["error"]["type"] == "benchmark_instrumentation"
-    assert "zero provider request payloads" in result["error"]["message"]
+    assert "zero HTTP dispatch attempts" in result["error"]["message"]
     assert result["rawModelOutput"]
     assert len(client.calls) == 1
 
@@ -358,7 +359,7 @@ async def test_story_benchmark_reports_multiple_recorded_requests_without_choosi
 
     assert result["status"] == "error"
     assert result["error"]["type"] == "benchmark_instrumentation"
-    assert "2 provider request payloads" in result["error"]["message"]
+    assert "2 offline logical invocations" in result["error"]["message"]
     assert "modelInput" not in result
     assert len(client.calls) == 2
 
@@ -481,8 +482,11 @@ async def test_all_story_cases_use_real_services_saved_authoring_projects_and_no
         assert item["structuralValid"]
         assert item["rawModelOutput"]
         assert item["structuredStoryPlannerOutput"]
+        assert item["requestAccounting"]["evidence"] == "offline_logical"
+        assert item["requestAccounting"]["attemptCount"] is None
+        assert item["generationTransport"] is None
         assert item["settings"] == {"temperature": 0.4, "seedMode": "fixed", "fixedSeed": 1,
-            "variations": 1, "reasoning": "on", "transport": "non_streaming",
+            "variations": 1, "reasoning": "on", "transport": None,
             "repair": "never", "automaticRetry": "never", "llmJudge": "none"}
         assert item["effectiveRequest"]["temperature"] == 0.4
         assert item["effectiveRequest"]["seed"] == 1

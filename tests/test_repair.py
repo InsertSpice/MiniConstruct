@@ -427,6 +427,7 @@ async def test_repair_fixes_bad_timestamp_without_reconciling_shot_count(workspa
     result = await routes.repair(repair_request(workspace), RepairConnection().request)
 
     assert result.prompt == repaired
+    assert result.repair_status == "repaired"
     assert result.prompt.count("[Shot ") == 4
     assert "<d>[English] Keep moving.</d>" in result.prompt
     assert "overall_soundscape:\nRain and distant traffic." in result.prompt
@@ -547,3 +548,262 @@ async def test_repair_passes_comparison_normalized_prompt_to_model_and_reapplies
     assert "<Picture 3> (scale relationship between [Shot 1]-[Shot 3]): weak_reference - retain the scale relationship." in result.prompt
     assert "<Picture 3> is the Character Comparison / Scale reference for\n<Subject 1> and <Subject 2>, establishing their visible relative height." in result.prompt
     assert result.validation.valid
+
+
+@pytest.fixture
+def station_montage():
+    return identity_prompt("Alice, the woman in <Picture 1>", "Ben, the man in <Picture 2>").replace(
+        "<Subject 1> (appears in [Shot 1])", "<Subject 1> (appears in [Shot 1], [Shot 2], [Shot 3], [Shot 4])",
+    ).replace(
+        "<Subject 1> waves to <Subject 2>.",
+        "<Subject 1> waves to <Subject 2>.\n"
+        "[Shot 2] At 00:02.250, Alice steps into frame to inspect the station clock.\n"
+        "[Shot 3] At 00:08.000, <Subject 1> remains off-screen throughout this shot. Rain beads on an empty bench.\n"
+        "[Shot 4] At 00:12.750, <Subject 1> stays off-screen throughout the shot. A train rolls past.",
+    )
+
+
+@pytest.mark.asyncio
+async def test_repair_montage_uses_established_name_and_removes_only_explicit_absences(
+    workspace_factory, image_asset_factory, station_montage, tmp_path, monkeypatch,
+):
+    from miniconstruct.project_store import ProjectStore
+
+    monkeypatch.setenv("MINICONSTRUCT_PROJECTS_ROOT", str(tmp_path / "projects"))
+    store = ProjectStore()
+    project = store.create_project(identity_workspace(workspace_factory, image_asset_factory))
+    store.set_subject_narrative_name(project.project_id, "subject-1", "Alice")
+    request = repair_request(project.workspace.model_copy(update={"duration_seconds": 14}), station_montage)
+    request.filesystem_project_id = project.project_id
+    request.generation_id = project.active_generation_id
+    monkeypatch.setattr(routes, "OpenAICompatibleClient", lambda _: pytest.fail("provider constructed"))
+
+    result = await routes.repair(request)
+
+    assert result.repair_status == "repaired" and result.validation.valid
+    assert result.prompt == station_montage.replace(
+        "[Shot 1], [Shot 2], [Shot 3], [Shot 4]", "[Shot 1], [Shot 2]",
+    ).replace("Alice steps into", "<Subject 1> steps into")
+    assert result.authoring_path == "one_shot"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("visible", [True, False])
+async def test_contextual_repair_resolves_missing_visual_binding_or_removes_false_membership(
+    workspace_factory, image_asset_factory, station_montage, monkeypatch, visible,
+):
+    workspace = identity_workspace(workspace_factory, image_asset_factory).model_copy(update={"duration_seconds": 14})
+    shot = "A close-up frames the woman from the opening shot." if visible else "A close-up isolates the empty clock face."
+    malformed = station_montage.replace("Alice steps into frame to inspect the station clock.", shot)
+    repaired = malformed.replace("[Shot 1], [Shot 2], [Shot 3], [Shot 4]", "[Shot 1], [Shot 2]" if visible else "[Shot 1]")
+    if visible:
+        repaired = repaired.replace("the woman from the opening shot", "<Subject 1>, the woman from the opening shot")
+    client = RepairClient(repaired)
+    calls = []
+    monkeypatch.setattr(routes, "OpenAICompatibleClient", lambda _: calls.append(client) or client)
+
+    result = await routes.repair(repair_request(workspace, malformed))
+
+    assert calls == [client] and result.repair_status == "repaired"
+    assert result.prompt == repaired and result.validation.valid
+    user_material = client.messages[-1]["content"]
+    assert "Retention analysis lists Subject 1 in Shot 2" in user_material
+    assert "Retention analysis lists Subject 1 in Shot 3" not in user_material
+    assert "If the evidence does not determine which correction is right" in client.messages[0]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", ["ambiguous", "new_subject", "erase_valid_appearance"])
+async def test_unresolved_retention_preserves_exact_prompt_and_reports_what_to_fix(
+    workspace_factory, image_asset_factory, station_montage, monkeypatch, response,
+):
+    workspace = identity_workspace(workspace_factory, image_asset_factory).model_copy(update={"duration_seconds": 14})
+    prompt = station_montage.replace("Alice steps into frame to inspect the station clock.", "A hand reaches into frame.")
+    prompt = "\r\n" + prompt.replace("\n", "\r\n") + "\r\n "
+    candidate = prompt.replace("[Shot 1], [Shot 2], [Shot 3], [Shot 4]", "[Shot 1], [Shot 2]")
+    if response == "new_subject":
+        candidate = candidate.replace("A hand reaches", "<Subject 3>'s hand reaches").replace(
+            "summary:", "<Subject 3> is a stranger.\r\n\r\nsummary:",
+        ).replace("[Shot 1], [Shot 2]", "[Shot 1]")
+    elif response == "erase_valid_appearance":
+        candidate = candidate.replace("[Shot 1], [Shot 2]", "[Shot 2]").replace("A hand reaches", "<Subject 1>'s hand reaches")
+    client = RepairClient(candidate)
+    monkeypatch.setattr(routes, "OpenAICompatibleClient", lambda _: client)
+
+    result = await routes.repair(repair_request(workspace, prompt))
+
+    assert result.repair_status == "unresolved" and result.prompt == prompt
+    assert not result.validation.valid
+    if response == "ambiguous":
+        assert "Review the flagged shots" in result.warnings[0] and "Shot 2" in result.warnings[0]
+    elif response == "new_subject":
+        assert "introduced a new Subject label" in result.warnings[0]
+    else:
+        assert "removed an existing valid Subject appearance" in result.warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_repair_trims_a_redundant_final_boundary_without_moving_cuts(workspace_factory, monkeypatch):
+    prompt = FOUR_SHOT_PROMPT.replace("At 09.000", "At 00:12.750").replace(
+        "the cyclist arrives.", "the cyclist arrives. The final shot ends at 00:14.500.",
+    )
+    workspace = workspace_factory(durationSeconds=14, shots=4)
+    monkeypatch.setattr(routes, "OpenAICompatibleClient", lambda _: pytest.fail("provider constructed"))
+
+    result = await routes.repair(repair_request(workspace, prompt))
+
+    assert result.repair_status == "repaired" and result.validation.valid
+    assert result.prompt == prompt.replace("00:14.500", "00:14.000")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", ["retimed", "still_over", "dropped_shot", "changed_action"])
+async def test_repair_redistributes_complex_timing_once_and_validates_before_adoption(workspace_factory, monkeypatch, response):
+    prompt = FOUR_SHOT_PROMPT.replace("At 00:03.000", "At 00:14.500").replace("At 09.000", "At 00:15.000").replace(
+        "the cyclist arrives.", "the cyclist arrives. The final shot ends at 00:15.500.",
+    )
+    candidate = prompt.replace("00:14.500", "00:08.125").replace("00:15.000", "00:12.750").replace(
+        " The final shot ends at 00:15.500.", "",
+    )
+    if response == "still_over":
+        candidate = candidate.replace("00:12.750", "00:14.000")
+    elif response == "dropped_shot":
+        candidate = candidate.replace("\n[Shot 4] At 00:12.750, the cyclist arrives.", "")
+    elif response == "changed_action":
+        candidate = candidate.replace("the cyclist arrives", "the cyclist crashes")
+    client = RepairClient(candidate)
+    calls = []
+    monkeypatch.setattr(routes, "OpenAICompatibleClient", lambda _: calls.append(client) or client)
+
+    result = await routes.repair(repair_request(workspace_factory(durationSeconds=14, shots=4), prompt))
+
+    assert calls == [client]
+    assert "Shot 3 begins at 00:14.500, exceeding the configured 14-second duration by 0.500 seconds." in client.messages[-1]["content"]
+    assert "14-second duration is a hard endpoint" in client.messages[0]["content"]
+    if response == "retimed":
+        assert result.repair_status == "repaired" and result.validation.valid and result.prompt == candidate
+    else:
+        assert result.repair_status == "unresolved" and not result.validation.valid and result.prompt == prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed_words", [False, True])
+async def test_model_cut_repair_preserves_dialogue_and_current_output(workspace_factory, monkeypatch, changed_words):
+    workspace = workspace_factory(durationSeconds=8, shots=4, dialogue="Cyclist: Keep moving.")
+    original = "\r\n" + FOUR_SHOT_PROMPT.replace("At 09.000", "At 00:08.000").replace("\n", "\r\n") + "\r\n "
+    candidate = original.strip().replace("00:08.000", "00:05.250")
+    if changed_words:
+        candidate = candidate.replace("Keep moving.", "Stop moving.")
+    request = repair_request(workspace, original)
+    client = RepairClient(candidate)
+    monkeypatch.setattr(routes, "OpenAICompatibleClient", lambda _: client)
+
+    result = await routes.repair(request)
+
+    assert client.messages is not None
+    if changed_words:
+        assert result.repair_status == "unresolved"
+        assert "Exact dialogue was not preserved: Keep moving." in result.warnings[0]
+        assert result.prompt.encode() == original.encode()
+        assert result.validation == validate_workspace_prompt(original, workspace)
+        assert result.source_fingerprint == request.source_fingerprint
+        assert result.reference_map == request.reference_map and result.authoring_path == request.authoring_path
+    else:
+        assert result.repair_status == "repaired" and result.prompt == candidate and result.validation.valid
+
+
+@pytest.mark.asyncio
+async def test_model_format_fix_cannot_introduce_workspace_shot_count_error(workspace_factory, monkeypatch):
+    workspace = workspace_factory(shots=4)
+    valid = FOUR_SHOT_PROMPT.replace("At 09.000", "At 00:05.000")
+    original = valid.replace("the cyclist arrives.", "the cyclist arrives beside <Picture 9>.")
+    candidate = valid.replace("\n[Shot 4] At 00:05.000, the cyclist arrives.", "")
+    client = RepairClient(candidate)
+    monkeypatch.setattr(routes, "OpenAICompatibleClient", lambda _: client)
+
+    result = await routes.repair(repair_request(workspace, original))
+
+    assert result.repair_status == "unresolved" and result.prompt == original
+    assert "workspace consistency" in result.warnings[0] and "Requested 4 shots" in result.warnings[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("timing", "mention", "rewrite"), [
+    (False, "Alice", None),
+    (False, "the woman in a red coat", None),
+    (True, "Alice", None),
+    (False, "Alice", ("studies the departures", "burns the timetable")),
+    (True, "Alice", ("in profile", "behind the ticket counter")),
+    (False, "Alice", ("in a red coat", "in a silver dress")),
+    (True, "Alice", ('"Alice"', '"<Subject 1>"')),
+    (True, "Alice", (" <d>[English] Last train.</d>", "")),
+    (False, "Alice", ("the empty platform", "<Subject 1>")),
+])
+async def test_retention_binding_and_membership_preserve_shot_content(
+    workspace_factory, image_asset_factory, monkeypatch, timing, mention, rewrite,
+):
+    workspace = identity_workspace(workspace_factory, image_asset_factory).model_copy(update={"shots": 3})
+    original = identity_prompt("Alice, the woman in a red coat shown in <Picture 1>", "Ben, the man in <Picture 2>")
+    original = original.replace("<Subject 1> (appears in [Shot 1])", "<Subject 1> (appears in [Shot 1], [Shot 2], [Shot 3])")
+    original = original.replace("<Subject 1> waves to <Subject 2>.", (
+        "<Subject 1> waves to <Subject 2>.\n"
+        f"[Shot 2] At 00:02.000, {mention} studies the departures in profile. A sign reads \"Alice\".\n"
+        "[Shot 3] At 00:04.000, rain falls on the empty platform."
+    ))
+    if timing:
+        original = original.replace("00:04.000", "00:08.000").replace(
+            "the empty platform.", "the empty platform. <d>[English] Last train.</d> The final shot ends at 00:09.000.",
+        )
+    candidate = original.replace("[Shot 1], [Shot 2], [Shot 3]", "[Shot 1], [Shot 2]").replace(
+        f"{mention} studies", "<Subject 1> studies",
+    ).replace("00:08.000", "00:04.000").replace(" The final shot ends at 00:09.000.", "")
+    if rewrite:
+        candidate = candidate.replace(*rewrite)
+    assert validate_workspace_prompt(candidate, workspace).valid
+    client = RepairClient(candidate)
+    monkeypatch.setattr(routes, "OpenAICompatibleClient", lambda _: client)
+    request = repair_request(workspace, original)
+
+    result = await routes.repair(request)
+
+    assert client.messages is not None
+    if rewrite:
+        assert result.repair_status == "unresolved" and result.prompt == original
+        assert result.reference_map == request.reference_map and result.reference_map
+        assert result.validation == validate_workspace_prompt(original, workspace)
+        assert result.warnings
+    else:
+        assert result.repair_status == "repaired" and result.prompt == candidate and result.validation.valid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spoken", ["<d>Wait here.</d>", "Wait here."])
+async def test_retention_repair_allows_required_dialogue_markup(workspace_factory, image_asset_factory, monkeypatch, spoken):
+    workspace = identity_workspace(workspace_factory, image_asset_factory).model_copy(update={"dialogue": "Alice: Wait here."})
+    original = identity_prompt("Alice, the woman in <Picture 1>", "Ben, the man in <Picture 2>").replace(
+        "<Subject 1> waves to <Subject 2>.", f"Alice waves to <Subject 2> and says {spoken}",
+    )
+    candidate = original.replace("Alice waves", "<Subject 1> waves").replace(spoken, "<d>[English] Wait here.</d>")
+    client = RepairClient(candidate)
+    monkeypatch.setattr(routes, "OpenAICompatibleClient", lambda _: client)
+
+    result = await routes.repair(repair_request(workspace, original))
+
+    assert client.messages is not None and result.repair_status == "repaired"
+    assert result.prompt == candidate and result.validation.valid
+
+
+@pytest.mark.asyncio
+async def test_shared_visual_description_cannot_establish_retention_binding(workspace_factory, image_asset_factory, monkeypatch):
+    workspace = identity_workspace(workspace_factory, image_asset_factory)
+    original = identity_prompt("the woman shown in <Picture 1>", "the woman in red shown in <Picture 2>").replace(
+        "<Subject 1> waves to <Subject 2>.", "The woman waves to <Subject 2>.",
+    )
+    candidate = original.replace("The woman waves", "<Subject 1> waves")
+    monkeypatch.setattr(routes, "OpenAICompatibleClient", lambda _: RepairClient(candidate))
+
+    result = await routes.repair(repair_request(workspace, original))
+
+    assert validate_workspace_prompt(candidate, workspace).valid
+    assert result.repair_status == "unresolved" and result.prompt == original
+    assert "Shot 1" in result.warnings[0]

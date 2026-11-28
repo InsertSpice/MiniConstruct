@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import httpx
 import pytest
 
 from miniconstruct.api import routes
+from miniconstruct.app import app
 from miniconstruct.h3.builder import numbered_assets
 from miniconstruct.models.api import LLMSettings, ReferenceManifestRequest
 from miniconstruct.models.workspace import Workspace
@@ -66,7 +68,10 @@ async def test_reference_manifest_returns_canonical_labels_for_identity_and_vide
             },
         ],
     })
-    response = await routes.reference_manifest(request)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        result = await client.post("/api/reference-manifest", json=request.model_dump(mode="json", by_alias=True))
+    assert result.status_code == 200, result.text
+    response = result.json()
     projection = Workspace.model_construct(mode=request.mode, assets=request.assets, subjects=request.subjects)
     expected = {asset.id: label for asset, label in numbered_assets(projection)}
     assert {entry["id"]: entry["h3Label"] for entry in response["entries"]} == expected

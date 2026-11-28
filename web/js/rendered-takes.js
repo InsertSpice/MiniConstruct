@@ -500,11 +500,14 @@ export function createRenderedTakes({ root, liveRoot = root, api, getContext: re
           retryingIds.add(item.id); busy = true; error = ""; render();
           try {
             const receipt = await api.retryRenderSubmission(context.projectId, context.generationId, item.id);
-            onMutation(receipt, context);
             if (contextKey(getContext()) !== identity) return;
-            if (!receipt.renderSubmissionId || !receipt.promptId) throw new Error("Submission status is unknown. Check ComfyUI before sending again.");
-            await watchSubmitted(receipt, context);
-            if (receipt.provenanceWarning) error = receipt.provenanceWarning;
+            if (receipt.submitted !== true || !receipt.promptId) throw new Error("Submission status is unknown. Check ComfyUI before sending again.");
+            onMutation(receipt, context);
+            if (receipt.renderSubmissionId) await watchSubmitted(receipt, context);
+            if (contextKey(getContext()) === identity && (receipt.provenanceWarning || !receipt.renderSubmissionId)) {
+              error = `Queued in ComfyUI. Prompt ID: ${receipt.promptId}`;
+              if (receipt.provenanceWarning) error += ` · ${receipt.provenanceWarning}`;
+            }
           } catch (e) { if (contextKey(getContext()) === identity) error = e.message; }
           finally { retryingIds.delete(item.id); busy = false; render(); schedulePolling(); }
         }, card);

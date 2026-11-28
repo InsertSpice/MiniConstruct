@@ -1,5 +1,5 @@
 import { freshVisualHandoff, renderVisualHandoff, visiblePromptWarnings } from "./visual-handoff.js";
-import { readMediaReference, mediaPayloadStatus, metadataOnlyWorkspace, adoptSavedMedia } from "./media-assets.js";
+import { classifyAssetFile, readMediaReference, mediaPayloadStatus, metadataOnlyWorkspace, adoptSavedMedia } from "./media-assets.js";
 import { createReferenceAuthority, replacePicture } from "./reference-authority.js";
 import { api } from "./api.js";
 import { H3_ASPECT_RATIO_CHOICES } from "./aspect-ratios.js";
@@ -63,6 +63,7 @@ import { createNavigationAuthority } from "./navigation-authority.js";
 let storyPlanner = null;
 const providerActivity = createProviderActivity();
 const navigationAuthority = createNavigationAuthority();
+let instructionsSession = 0, instructionsRequest = 0;
 let continuationDrafting = null;
 let providerContextEpoch = 0;
 function providerAttempt(id, label, status, cancel, options = {}) {
@@ -143,9 +144,7 @@ const state = {
   filesystemProjects: [],
   legacyProjects: [],
   dirty: true,
-  pendingAssetKind: null,
-  pendingAssetSubjectId: null,
-  reattachId: null,
+  pendingAssetPicker: null,
   endpoint: {
     id: "manual-endpoint",
     displayName: "Manual endpoint",
@@ -654,6 +653,7 @@ function setMode(mode, dirty = true) {
     const active = button.dataset.mode === mode;
     button.classList.toggle("active", active);
     button.setAttribute("aria-checked", String(active));
+    button.tabIndex = active ? 0 : -1;
   });
   $("#mode-description").textContent = modeDescriptions[mode];
   $("#references-panel").classList.toggle("hidden", mode === "T2VA");
@@ -662,6 +662,28 @@ function setMode(mode, dirty = true) {
   renderAssetActions();
   renderAssets();
   if (dirty) setDirty();
+}
+
+
+function bindModeControls() {
+  const buttons = $$("[data-mode]");
+  buttons.forEach((button, index) => {
+    button.addEventListener("click", () => setMode(button.dataset.mode));
+    button.addEventListener("keydown", event => {
+      const forward = event.key === "ArrowRight" || event.key === "ArrowDown";
+      const backward = event.key === "ArrowLeft" || event.key === "ArrowUp";
+      if (forward || backward) {
+        event.preventDefault();
+        const offset = forward ? 1 : -1;
+        const next = buttons[(index + offset + buttons.length) % buttons.length];
+        next.focus();
+        setMode(next.dataset.mode);
+      } else if (event.key === " " || event.key === "Spacebar") {
+        event.preventDefault();
+        setMode(button.dataset.mode);
+      }
+    });
+  });
 }
 
 function renderAssetActions() {
@@ -948,32 +970,68 @@ function markDialogueResolutionStale() {
   renderDialogueLanguageUi();
 }
 
-async function refreshDialogueResolution(authoringPath = state.activeProjectType === "filesystem" ? "story" : "one_shot", forGeneration = false, generationSignal) {
-  if (state.dialogueLanguage === "as_written") return;
-  const controller = new AbortController();
-  let cancelled = false, activityToken = null;
-  if (!forGeneration) {
-    const label = `Spoken Output — ${state.dialogueLanguage}`;
-    activityToken = providerAttempt("dialogue-translation", label, message => $("#dialogue-resolution-status").textContent = message,
-      () => { cancelled = true; controller.abort(); $("#dialogue-resolution-status").textContent = "Translation cancelled."; providerActivity.finish(activityToken); },
-      { verb: "Translating", requestLabel: `Translate / Refresh — ${state.dialogueLanguage}` });
-    if (!activityToken) return;
-  }
+let pendingDialogueTranslation = null;
+
+async function refreshDialogueResolution(authoringPath = state.activeProjectType === "filesystem" ? "story" : "one_shot", forGeneration = false, generationSignal, isCurrent = () => true) {
+  if (state.dialogueLanguage === "as_written" || !isCurrent()) return false;
   const epoch = providerContextEpoch;
-  const sourceText = $("#dialogue").value, targetLanguage = state.dialogueLanguage;
-  $("#dialogue-resolution-status").textContent = "Translating…";
-  try {
-    const nativeSource = state.activeProjectType === "filesystem" && state.visualHandoff.strategy === "native_i2va_continuation"
-      ? { filesystemProjectId: state.currentProjectId, generationId: state.activeGenerationId } : {};
-    const result = await api.resolveDialogue({ authoringPath, workspace: captureWorkspace(), llm: settings(), ...nativeSource }, forGeneration ? generationSignal : controller.signal);
-    if (cancelled || generationSignal?.aborted || !providerContextCurrent(epoch)
-        || sourceText !== $("#dialogue").value || targetLanguage !== state.dialogueLanguage) return;
-    state.dialogueResolution = result.resolution;
-    renderDialogueLanguageUi(); setDirty();
-  } catch (error) {
-    if (cancelled || error.name === "AbortError") { $("#dialogue-resolution-status").textContent = "Translation cancelled."; return; }
-    throw error;
-  } finally { providerActivity.finish(activityToken); }
+  const projectType = state.activeProjectType, projectId = state.currentProjectId, generationId = state.activeGenerationId;
+  const sourceText = $("#dialogue").value, targetLanguage = state.dialogueLanguage, resolution = state.dialogueResolution;
+  const nativePolicy = () => state.activeProjectType === "filesystem" && state.visualHandoff.strategy === "native_i2va_continuation"
+    ? state.visualHandoff : null;
+  const handoff = nativePolicy();
+  const ownsWorkspace = () => providerContextCurrent(epoch) && projectType === state.activeProjectType
+    && projectId === state.currentProjectId && generationId === state.activeGenerationId;
+  const ownsInputs = () => ownsWorkspace() && handoff === nativePolicy()
+    && sourceText === $("#dialogue").value && targetLanguage === state.dialogueLanguage
+    && resolution === state.dialogueResolution;
+  const controller = new AbortController();
+  const signal = forGeneration ? generationSignal : controller.signal;
+  const operation = forGeneration ? null : { ownsWorkspace, settlement: null };
+  const showStatus = message => { if (ownsInputs()) $("#dialogue-resolution-status").textContent = message; };
+  const status = message => {
+    if (!operation || pendingDialogueTranslation === operation) showStatus(message);
+  };
+
+  let activityToken = null;
+  if (!forGeneration) {
+    const label = `Spoken Output — ${targetLanguage}`;
+    activityToken = providerAttempt("dialogue-translation", label, message => { if (isCurrent()) showStatus(message); },
+      () => { controller.abort(); status("Translation cancelled."); providerActivity.finish(activityToken); },
+      { verb: "Translating", requestLabel: `Translate / Refresh — ${targetLanguage}` });
+    if (!activityToken) return false;
+  }
+
+  async function translate() {
+    try {
+      if (!isCurrent() || !ownsInputs() || signal?.aborted) return false;
+      status("Translating…");
+      // Keep native authoring validation on the route, independent of the translation fingerprint.
+      const nativeSource = handoff ? { filesystemProjectId: projectId, generationId } : {};
+      const result = await api.resolveDialogue({ authoringPath, workspace: captureWorkspace(), llm: settings(), ...nativeSource }, signal);
+      if (signal?.aborted) { status("Translation cancelled."); return false; }
+      // A selector change or dialog close does not revoke an already dispatched translation.
+      if (ownsInputs()) {
+        state.dialogueResolution = result.resolution;
+        renderDialogueLanguageUi(); setDirty();
+      }
+      return true;
+    } catch (error) {
+      if (signal?.aborted || error.name === "AbortError") { status("Translation cancelled."); return false; }
+      if (!ownsInputs()) return false;
+      status("Translation failed.");
+      throw error;
+    } finally { if (activityToken) providerActivity.finish(activityToken); }
+  }
+
+  if (!operation) return translate();
+  // Register on the dispatch turn, before another inspector can finish its
+  // asynchronous currency check. Rejected provider attempts never get a record.
+  pendingDialogueTranslation = operation;
+  operation.settlement = translate().finally(() => {
+    if (pendingDialogueTranslation === operation) pendingDialogueTranslation = null;
+  });
+  return operation.settlement;
 }
 
 async function ensureDialogueResolution(authoringPath, signal) {
@@ -997,33 +1055,50 @@ async function syncReferenceAuthority() {
   return referenceAuthority?.sync();
 }
 
-async function changeReferenceAssets(change, dirtyOnFailure = false) {
+async function changeReferenceAssets(change, dirtyOnFailure = false, ticket = navigationAuthority.capture(state.currentProjectId, state.activeGenerationId)) {
   if (referenceMutation) return;
-  const context = [state.currentProjectId, state.activeGenerationId];
-  const previous = structuredClone({ assets: state.assets, subjects: state.subjects, nextSubjectNumber: state.nextSubjectNumber });
+  const ownsContext = () => navigationAuthority.ownsContext(ticket, state.currentProjectId, state.activeGenerationId);
+  // Reference edits mutate the mounted collection. Restoring a Workspace replaces it.
+  const workspaceAssets = state.assets;
+  const ownsMutation = () => state.assets === workspaceAssets
+    && state.currentProjectId === ticket.projectId && state.activeGenerationId === ticket.generationId;
+  const previous = structuredClone({ assets: workspaceAssets, subjects: state.subjects, nextSubjectNumber: state.nextSubjectNumber });
   const dirty = state.dirty;
+  const rollback = () => {
+    workspaceAssets.splice(0, workspaceAssets.length, ...previous.assets);
+    state.subjects = previous.subjects;
+    state.nextSubjectNumber = previous.nextSubjectNumber;
+    // Reference errors cannot discard concurrent Main Prompt edits.
+    setDirty(dirtyOnFailure || dirty || state.dirty);
+  };
   // Keep the canonical cards visible until the server accepts the proposed edit.
-  for (const control of $$("#asset-list button, #asset-list input, #asset-list select, #asset-list textarea, #asset-actions button")) control.disabled = true;
+  const controls = [...$$("#asset-list button, #asset-list input, #asset-list select, #asset-list textarea, #asset-actions button")]
+    .filter(control => !control.disabled);
+  for (const control of controls) control.disabled = true;
   const operation = (async () => {
+    let accepted = false;
     try {
-      await change();
-      if (context[0] !== state.currentProjectId || context[1] !== state.activeGenerationId)
-        throw new Error("The active Generation changed before the Reference Assets could be saved.");
+      if (await change() === false || !ownsMutation()) return;
+      if (!ownsContext()) { rollback(); return; }
       normalizeSubjectsInState();
-      await referenceAuthority?.sync();
-      if (context[0] !== state.currentProjectId || context[1] !== state.activeGenerationId) return;
-      if (state.activeProjectType !== "filesystem") setDirty();
+      await referenceAuthority?.sync({ ownsMutation, onAccepted: () => { accepted = true; } });
+      if (ownsMutation() && state.activeProjectType !== "filesystem") setDirty();
     } catch (error) {
-      if (context[0] === state.currentProjectId && context[1] === state.activeGenerationId) {
-        Object.assign(state, previous);
-        // Reference errors cannot discard concurrent Main Prompt edits.
-        setDirty(dirtyOnFailure || dirty || state.dirty);
+      if (accepted) {
+        const message = "Reference Assets were saved, but the editor could not refresh. Reopen this Generation to review them.";
+        if (ownsMutation()) toast(message);
+        throw Object.assign(new Error(message, { cause: error }), { referenceSyncAccepted: true });
       }
-      toast(`Could not save Reference Assets: ${error.message}`);
+      if (ownsMutation()) {
+        rollback();
+        toast(`Could not save Reference Assets: ${error.message}`);
+      }
       throw error;
     } finally {
-      if (context[0] === state.currentProjectId && context[1] === state.activeGenerationId) {
+      if (ownsMutation()) {
         renderAssetActions(); renderAssets();
+      } else {
+        for (const control of controls) control.disabled = false;
       }
     }
   })();
@@ -1212,7 +1287,12 @@ function assetCard(asset, label) {
     reattach.addEventListener("click", () => chooseAsset(asset.kind, asset.id)); actions.append(reattach);
   }
   const remove = document.createElement("button"); remove.className = "quiet danger"; remove.textContent = "Remove";
-  remove.addEventListener("click", () => editReferenceAssets(() => { state.assets = state.assets.filter(item => item.id !== asset.id); normalizeOrders(asset.kind); }));
+  remove.addEventListener("click", () => editReferenceAssets(() => {
+    const index = state.assets.indexOf(asset);
+    if (index === -1) return false;
+    state.assets.splice(index, 1);
+    normalizeOrders(asset.kind);
+  }));
   actions.append(remove); content.append(actions); card.append(preview, content); return card;
 }
 
@@ -1230,24 +1310,22 @@ function moveAsset(id, direction) {
   editReferenceAssets(() => { [siblings[current].order, siblings[target].order] = [siblings[target].order, siblings[current].order]; });
 }
 
+function captureAssetIngestionContext() {
+  return { ticket: navigationAuthority.capture(state.currentProjectId, state.activeGenerationId), mode: state.mode };
+}
+
 function chooseAsset(kind, reattachId = null, subjectId = null) {
-  state.pendingAssetKind = kind; state.reattachId = reattachId; state.pendingAssetSubjectId = subjectId;
+  state.pendingAssetPicker = { kind, reattachId, subjectId, context: captureAssetIngestionContext() };
   const input = $("#asset-file-input");
   input.accept = { image: "image/*", video: "video/*", audio: "audio/*" }[kind];
   input.multiple = !reattachId;
   input.value = ""; input.click();
 }
 
-function classifyAssetFile(file) {
-  if (file.type.startsWith("image/")) return "image";
-  if (file.type.startsWith("video/")) return "video";
-  if (file.type.startsWith("audio/")) return "audio";
-  if (file.type && file.type !== "application/octet-stream") return null;
-  const extension = file.name.split(".").pop()?.toLowerCase();
-  if (["jpg", "jpeg", "png", "webp", "gif", "avif", "bmp"].includes(extension)) return "image";
-  if (["mp4", "mov", "webm", "mkv", "m4v", "avi"].includes(extension)) return "video";
-  if (["wav", "mp3", "m4a", "aac", "ogg", "flac", "opus"].includes(extension)) return "audio";
-  return null;
+async function ingestPickedAssetFiles(event) {
+  const picker = state.pendingAssetPicker;
+  state.pendingAssetPicker = null;
+  if (picker) await ingestAssetFiles(event.target.files, picker.kind, picker.reattachId, picker.subjectId, null, picker.context);
 }
 
 async function processImage(file) {
@@ -1297,40 +1375,37 @@ function defaultImageRole() {
   return "subject_identity";
 }
 
-async function createAssetFromFile(file, kind, reattachId = null, subjectId = null, dropSubjectId = null) {
-  const context = [state.currentProjectId, state.activeGenerationId];
-  const requireContext = () => {
-    if (context[0] !== state.currentProjectId || context[1] !== state.activeGenerationId)
-      throw new Error("The active Generation changed while reading the reference file.");
-  };
+async function createAssetFromFile(file, classification, reattachId, subjectId, dropSubjectId, ownsDestination) {
+  const { kind } = classification;
+  let prepared;
+  try {
+    prepared = kind === "image" ? await processImage(file)
+      : await readMediaReference(file, classification, () => ownsDestination() ? readDuration(file, kind) : null);
+  } catch (error) {
+    if (!ownsDestination()) return null;
+    throw error;
+  }
+  if (!ownsDestination()) return null;
+
   if (reattachId) {
     const asset = state.assets.find(item => item.id === reattachId);
-    if (!asset) return null;
-    const replacement = kind === "image" ? replacePicture(asset, file, await processImage(file))
-      : await readMediaReference(file, kind, readDuration);
-    requireContext(); Object.assign(asset, replacement, { payloadAvailability: null, payloadSha256: null });
+    const replacement = kind === "image" ? replacePicture(asset, file, prepared) : prepared;
+    Object.assign(asset, replacement, { payloadAvailability: null, payloadSha256: null });
     asset.attached = true;
     return `${asset.filename} ${kind === "image" ? "replaced" : "reattached"}`;
   }
   const asset = {
-    id: uid(), kind, filename: file.name, mimeType: file.type || `${kind}/unknown`,
+    id: uid(), kind, filename: file.name,
     durationSeconds: null, role: kind === "image"
       ? (state.mode === "Ref2VA" && dropSubjectId === "" ? "general_visual" : defaultImageRole())
       : roleCatalog[kind][0][0],
     notes: "", options: {}, subjectIdentity: defaultSubjectIdentity(state.projectSequence), order: state.assets.filter(item => item.kind === kind).length, attached: true, image: null,
   };
   if (kind === "image") {
-    asset.image = await processImage(file);
-    asset.mimeType = asset.image.data_url.slice(5).split(";")[0];
-  }
-  else {
-    Object.assign(asset, await readMediaReference(file, kind, readDuration));
-  }
-  requireContext();
-  if (kind === "image" && state.mode === "Ref2VA" && dropSubjectId && dropSubjectId !== "") {
-    const subjects = state.projectSequence ? availableSubjects(state.subjects, state.projectSequence) : state.subjects;
-    if (!subjects.some(subject => subject.id === dropSubjectId))
-      throw new Error("The Subject drop target is no longer available in this Generation.");
+    asset.image = prepared;
+    asset.mimeType = prepared.data_url.slice(5).split(";")[0];
+  } else {
+    Object.assign(asset, prepared);
   }
   if (kind === "image" && state.mode !== "Ref2VA") {
     state.assets.filter(item => item.kind === "image" && item.role === asset.role)
@@ -1348,33 +1423,47 @@ async function createAssetFromFile(file, kind, reattachId = null, subjectId = nu
   return asset.filename;
 }
 
-async function ingestAssetFiles(files, forcedKind = null, reattachId = null, subjectId = null, dropSubjectId = null) {
-  const isReattach = Boolean(reattachId);
+async function ingestAssetFiles(files, forcedKind = null, reattachId = null, subjectId = null, dropSubjectId = null, { ticket, mode } = captureAssetIngestionContext()) {
+  const targetSubjectId = dropSubjectId || subjectId;
+  const ownsNavigation = () => navigationAuthority.ownsContext(ticket, state.currentProjectId, state.activeGenerationId);
+  const ownsDestination = () => ownsNavigation() && state.mode === mode
+    && (!reattachId || state.assets.some(asset => asset.id === reattachId && asset.kind === forcedKind))
+    && (!targetSubjectId || availableSubjects(state.subjects, state.projectSequence).some(subject => subject.id === targetSubjectId));
   const accepted = [], rejected = [];
   for (const file of [...files]) {
-    const classified = classifyAssetFile(file);
-    if (!classified || (forcedKind && classified !== forcedKind)) {
+    if (!ownsDestination()) break;
+    const classification = classifyAssetFile(file);
+    const kind = classification?.kind;
+    if (!kind || (forcedKind && kind !== forcedKind)) {
       rejected.push(file.name); continue;
     }
-    if (state.mode !== "Ref2VA" && classified !== "image") {
+    if (mode !== "Ref2VA" && kind !== "image") {
       rejected.push(`${file.name} (Video/Audio are available in Ref2VA)`); continue;
     }
     try {
       let result;
-      const contextualSubjectId = classified === "image" && state.mode === "Ref2VA" && dropSubjectId ? dropSubjectId : subjectId;
-      await changeReferenceAssets(async () => { result = await createAssetFromFile(file, forcedKind || classified, reattachId, contextualSubjectId, dropSubjectId); });
+      const contextualSubjectId = kind === "image" ? targetSubjectId : null;
+      await changeReferenceAssets(async () => {
+        result = await createAssetFromFile(file, classification, reattachId, contextualSubjectId, dropSubjectId, ownsDestination);
+        return result !== null;
+      }, false, ticket);
       if (result) accepted.push(result);
-      if (reattachId) break;
-    } catch {
+      if (result === null || reattachId) break;
+    } catch (error) {
+      if (error?.referenceSyncAccepted) return;
       rejected.push(file.name);
     }
   }
+  if (!ownsNavigation()) return;
+  if (!ownsDestination()) {
+    toast("The reference attachment target is no longer available.");
+    return;
+  }
   if (accepted.length) {
     renderAssets();
-    toast(isReattach ? accepted[0] : accepted.length === 1 ? `${accepted[0]} added` : `${accepted.length} reference assets added`);
+    toast(reattachId ? accepted[0] : accepted.length === 1 ? `${accepted[0]} added` : `${accepted.length} reference assets added`);
   }
   if (rejected.length) toast(`Unsupported or incompatible: ${rejected.join(", ")}`);
-  state.pendingAssetKind = null; state.reattachId = null; state.pendingAssetSubjectId = null;
 }
 
 async function runConnection(action) {
@@ -1688,7 +1777,8 @@ function renderOutput() {
   $("#edit-raw").setAttribute("aria-selected", String(state.rawEdit));
   $("#output").readOnly = generating || state.repairRunning;
   for (const id of ["copy-output", "download-output"]) $("#" + id).disabled = !current;
-  for (const id of ["validate-output", "regenerate"]) $("#" + id).disabled = !current || generating;
+  $("#validate-output").disabled = !current || generating || state.repairRunning;
+  $("#regenerate").disabled = !current || generating;
   const repairButton = $("#repair-output");
   const repairUi = repairUiState({ hasOutput: Boolean(current), generating, repairRunning: state.repairRunning });
   repairButton.disabled = repairUi.disabled;
@@ -1738,7 +1828,9 @@ function captureActiveSelection() {
 }
 
 function revisionStale() {
-  return Boolean(state.revision?.stale) || revisionIsStale(state.outputs, state.outputIndex, state.revision);
+  const revision = state.revision;
+  return Boolean(revision?.stale) || revisionIsStale(state.outputs, state.outputIndex, revision)
+    || (revision.authoringPath !== "story" && revision.workspace.durationSeconds !== Number($("#duration").value));
 }
 
 function markRevisionStale(message = "The source prompt changed.") {
@@ -1860,7 +1952,7 @@ async function generateRevision() {
   };
   try {
     await syncReferenceAuthority();
-    if (revisionStale()) throw new Error("Reference Assets changed. Reopen Revision against the current Workspace.");
+    if (revisionStale()) throw new Error(revision.staleMessage || "The Workspace changed. Reopen Revision with the current settings.");
     await api.streamRevision(request, {
       signal: revision.controller.signal,
       onEvent: ({ event, data }) => {
@@ -1930,7 +2022,7 @@ function applyRevision(anyway = false) {
   const permitted = anyway
     ? !$("#apply-revision-anyway").disabled
     : !$("#apply-revision").disabled;
-  if (!revision || !permitted || !applyRevisionCandidate(state.outputs, state.outputIndex, revision)) {
+  if (!revision || !permitted || revisionStale() || !applyRevisionCandidate(state.outputs, state.outputIndex, revision)) {
     if (revision) markRevisionStale();
     return;
   }
@@ -1960,17 +2052,20 @@ function renderValidation(validation, label = null) {
 
 async function validateCurrent() {
   const index = state.outputIndex, current = state.outputs[index]; if (!current) return;
-  current.prompt = $("#output").value;
+  const authoringPath = current.authoringPath || "one_shot";
+  const durationSeconds = Number($("#duration").value);
   try {
     const audit = await api.validate({
       ...(state.activeProjectType === "filesystem" ? { filesystemProjectId: state.currentProjectId, generationId: state.activeGenerationId } : {}),
-      prompt: current.prompt, mode: state.mode, durationSeconds: Number($("#duration").value),
+      prompt: current.prompt, authoringPath,
+      mode: state.mode, durationSeconds,
       shots: $("#shots").value.trim() === "" ? null : Number($("#shots").value),
-      assets: state.assets, dialogue: $("#dialogue").value,
+      assets: state.assets, subjects: state.subjects, dialogue: $("#dialogue").value,
       dialogueLanguage: state.dialogueLanguage, dialogueResolution: state.dialogueResolution,
       executionRouting: current.executionRouting || { assets: {} },
     });
-    if (state.outputIndex !== index || state.outputs[index] !== current) return;
+    if (state.outputIndex !== index || state.outputs[index] !== current || state.repairRunning
+        || (authoringPath !== "story" && durationSeconds !== Number($("#duration").value))) return;
     state.outputs[index] = currentFormatAudit(current, audit);
     renderValidation(audit, "Current Format Audit");
     workflowPreparation?.sync();
@@ -1994,48 +2089,87 @@ async function repairCurrent() {
   try {
     await syncReferenceAuthority();
     if (cancelled || !providerContextCurrent(contextEpoch)) return;
-    const result = await api.repair({ ...buildGenerateRequest(current.authoringPath || "one_shot"), executionRouting: current.executionRouting || { assets: {} }, prompt: $("#output").value, findings: (current.currentAudit || current.validation)?.findings || [] }, controller.signal);
+    const authoringPath = current.authoringPath || "one_shot";
+    const request = buildGenerateRequest(authoringPath);
+    const result = await api.repair({ ...request, executionRouting: current.executionRouting || { assets: {} }, prompt: current.prompt }, controller.signal);
     if (cancelled || !providerContextCurrent(contextEpoch) || state.outputs[outputIndex] !== current) return;
+    if (authoringPath !== "story" && request.workspace.durationSeconds !== Number($("#duration").value)) {
+      toast("The selected duration changed during repair. Run Repair Format again for the new duration.");
+      return;
+    }
+    renderWarnings(result.warnings || []);
+    if (result.repairStatus === "unresolved" || result.repairStatus === "unchanged") {
+      current.currentAudit = result.validation;
+      toast(result.repairStatus === "unresolved"
+        ? "Format repair could not resolve the errors. Review the Format Audit."
+        : "The current prompt has no format errors to repair.");
+      return;
+    }
     markRevisionStale("The source prompt was replaced by format repair.");
     result.executionRouting = current.executionRouting;
     result.savedPromptTarget = current.savedPromptTarget;
-    state.outputs[outputIndex] = result; renderOutput(); renderWarnings(result.warnings || []); toast("One repair pass completed");
+    state.outputs[outputIndex] = result; renderOutput(); toast("Format repair applied and checked.");
     adopted = true; state.repairRunning = false; renderOutput(); updateEjectButton(); providerActivity.finish(activityToken);
-  } catch (error) { if (!cancelled && error.name !== "AbortError" && providerContextCurrent(contextEpoch)) toast(error.message); }
+  } catch (error) { if (!cancelled && error.name !== "AbortError" && providerContextCurrent(contextEpoch)) toast(`Format repair failed. ${error.message}`); }
   finally { providerActivity.finish(activityToken); if (!cancelled && !adopted) { state.repairRunning = false; renderOutput(); updateEjectButton(); } }
 }
 
 async function showInstructions() {
   const current = state.outputs[state.outputIndex];
   const authoringPath = current?.authoringPath || "one_shot";
+  const session = ++instructionsSession;
   $("#instructions-path").value = authoringPath;
   $("#instructions-dialog").showModal();
-  await loadInstructions(authoringPath);
+  await loadInstructions(authoringPath, session);
 }
 
-async function loadInstructions(authoringPath) {
+function instructionsRequestCurrent(authoringPath, session, request, ticket, projectId, generationId) {
+  const dialog = $("#instructions-dialog");
+  return session === instructionsSession && request === instructionsRequest && dialog.open === true
+    && $("#instructions-path").value === authoringPath
+    && navigationAuthority.ownsContext(ticket, state.currentProjectId, state.activeGenerationId)
+    && state.currentProjectId === projectId && state.activeGenerationId === generationId;
+}
+
+async function loadInstructions(authoringPath, session = instructionsSession) {
+  const request = ++instructionsRequest;
+  const projectId = state.currentProjectId, generationId = state.activeGenerationId;
+  const ticket = navigationAuthority.capture(projectId, generationId);
+  const isCurrent = () => instructionsRequestCurrent(authoringPath, session, request, ticket, projectId, generationId);
   try {
     await syncReferenceAuthority();
-    if (!await ensureInstructionsDialogue(authoringPath)) return;
-    const result = await api.assemble(buildGenerateRequest(authoringPath));
+    if (!isCurrent()) return;
+    if (!await ensureInstructionsDialogue(authoringPath, isCurrent) || !isCurrent()) return;
+    const generateRequest = buildGenerateRequest(authoringPath);
+    if (!isCurrent()) return;
+    const result = await api.assemble(generateRequest);
+    if (!isCurrent()) return;
     $("#instructions-output").textContent = result.instructions;
     renderWarnings([...(result.warnings || []), ...(result.capacity?.completionBudgetWarning ? [result.capacity.completionBudgetWarning] : [])]);
-  } catch (error) { toast(error.message); }
+  } catch (error) { if (isCurrent()) toast(error.message); }
 }
 
-async function ensureInstructionsDialogue(authoringPath) {
+async function ensureInstructionsDialogue(authoringPath, isCurrent = () => true) {
+  let canRefresh = true;
   while (true) {
+    if (!isCurrent()) return false;
     const snapshot = { dialogueLanguage: state.dialogueLanguage, dialogue: $("#dialogue").value, resolution: state.dialogueResolution };
     const needsProvider = await dialogueResolutionNeedsProvider(snapshot);
+    if (!isCurrent()) return false;
     const current = { dialogueLanguage: state.dialogueLanguage, dialogue: $("#dialogue").value, resolution: state.dialogueResolution };
     if (snapshot.dialogueLanguage !== current.dialogueLanguage || snapshot.dialogue !== current.dialogue || snapshot.resolution !== current.resolution) continue;
     if (!needsProvider) return true;
-    await refreshDialogueResolution(authoringPath);
-    const after = { dialogueLanguage: state.dialogueLanguage, dialogue: $("#dialogue").value, resolution: state.dialogueResolution };
-    if (snapshot.dialogueLanguage !== after.dialogueLanguage || snapshot.dialogue !== after.dialogue) continue;
-    const stillNeedsProvider = await dialogueResolutionNeedsProvider(after);
-    if (after.dialogueLanguage !== state.dialogueLanguage || after.dialogue !== $("#dialogue").value || after.resolution !== state.dialogueResolution) continue;
-    if (stillNeedsProvider) return false;
+    if (!canRefresh) return false;
+    const pending = pendingDialogueTranslation;
+    if (pending?.ownsWorkspace()) {
+      // Wait for adoption or failure, not just for the provider token to be released.
+      canRefresh = await pending.settlement;
+    } else {
+      const completed = await refreshDialogueResolution(authoringPath, false, undefined, isCurrent);
+      // A successful refresh for now-obsolete text does not consume the new input's attempt.
+      canRefresh = completed && (snapshot.dialogueLanguage !== state.dialogueLanguage || snapshot.dialogue !== $("#dialogue").value);
+    }
+    // Recheck ownership and currency before assembly or any subsequent refresh.
   }
 }
 
@@ -2593,6 +2727,7 @@ async function loadSelectedProject() {
       return;
     }
     const project = result.project;
+    navigationAuthority.invalidate();
     invalidateProviderContext();
     storyPlanner.resetProjectContext();
     restoreWorkspace({ ...project.workspace, projectId: null, projectName: project.name || project.workspace.projectName });
@@ -2713,6 +2848,7 @@ async function importProject(file) {
     if (payload.workspace) payload.workspace = metadataOnlyWorkspace(payload.workspace);
     const validated = await api.validateProject(payload);
     if (!storyPlanner.confirmContextChange({ dirty: state.dirty, message: "Import this Project?" })) return;
+    navigationAuthority.invalidate();
     invalidateProviderContext();
     storyPlanner.resetProjectContext();
     storyPlanner.restoreStoryIdea(validated.storyIdea);
@@ -2793,8 +2929,8 @@ function setupAssetDropTarget() {
 }
 
 function bindEvents() {
-  $$("[data-mode]").forEach(button => button.addEventListener("click", () => setMode(button.dataset.mode)));
-  $("#asset-file-input").addEventListener("change", event => ingestAssetFiles(event.target.files, state.pendingAssetKind, state.reattachId, state.pendingAssetSubjectId).catch(error => toast(error.message)));
+  bindModeControls();
+  $("#asset-file-input").addEventListener("change", event => ingestPickedAssetFiles(event).catch(error => toast(error.message)));
   $("#discover-models").addEventListener("click", () => runConnection("models"));
   $("#eject-model").addEventListener("click", ejectSelectedModel);
   $("#test-connection").addEventListener("click", () => runConnection("test"));
@@ -2883,6 +3019,8 @@ function bindEvents() {
   $("#apply-revision-anyway").addEventListener("click", () => applyRevision(true));
   $("#show-instructions").addEventListener("click", showInstructions);
   $("#instructions-path").addEventListener("change", event => loadInstructions(event.target.value));
+  $("#instructions-dialog").addEventListener("cancel", () => { instructionsSession++; instructionsRequest++; });
+  $("#instructions-dialog").addEventListener("close", event => { if (!event.currentTarget.open) { instructionsSession++; instructionsRequest++; } });
   $("#highlighted-view").addEventListener("click", () => setOutputView(false));
   $("#edit-raw").addEventListener("click", () => setOutputView(true));
   $$("[data-close-dialog]").forEach(button => button.addEventListener("click", () => $("#instructions-dialog").close()));
@@ -2911,6 +3049,12 @@ function bindEvents() {
   $("#output-highlighted").addEventListener("mouseup", captureActiveSelection);
   document.addEventListener("selectionchange", () => { if (!state.rawEdit) captureActiveSelection(); });
   $("#aspect-ratio").addEventListener("change", () => { $("#custom-ratio-wrap").classList.toggle("hidden", $("#aspect-ratio").value !== "custom"); setDirty(); });
+  $("#duration").addEventListener("input", event => {
+    if (state.revision && state.revision.authoringPath !== "story"
+        && state.revision.workspace.durationSeconds !== Number(event.target.value)) {
+      markRevisionStale("The selected duration changed. Reopen Revision with the current duration.");
+    }
+  });
   $("#creative-request").addEventListener("input", updateCharCount);
   $("#project-new").addEventListener("click", newProject); $("#project-save").addEventListener("click", () => saveProject(false));
   createProjectGeneratedState({ root: document,
@@ -2974,15 +3118,13 @@ function projectMutationContext() {
 
 async function init() {
   mountProviderActivity($("#provider-activity"), providerActivity);
-  const outputMutation = (response, context) => {
-    // A fingerprint is Project-wide, but its receipt belongs to the navigation
-    // that issued the request. A delayed old-Generation snapshot must not undo
-    // the fingerprint adopted by a newer Project/Generation load (including ABA).
-    if (state.contextReplacing || state.activeProjectType !== "filesystem"
-        || !navigationAuthority.current(context.navigationTicket)) return;
+  const outputMutation = (response, context, ownsReceipt = () => navigationAuthority.current(context.navigationTicket)) => {
+    // A delayed receipt must not overwrite the Project revision adopted by a
+    // newer Workspace, even when it has the same Project and Generation IDs.
+    if (state.contextReplacing || state.activeProjectType !== "filesystem" || !ownsReceipt()) return;
     if (context.projectId === state.currentProjectId && response.projectFingerprint) {
       // updatedAt is strictly ordered at the canonical write boundary. A response
-      // from an older commit must not roll back a newer same-navigation receipt.
+      // from an older commit must not roll back a newer Project revision.
       if (response.projectUpdatedAt && state.projectUpdatedAt
           && Date.parse(response.projectUpdatedAt) < Date.parse(state.projectUpdatedAt)) return;
       if (state.projectEditFingerprint && response.projectEditFingerprint
@@ -2998,11 +3140,11 @@ async function init() {
       generationId: state.activeGenerationId, projectFingerprint: state.projectFingerprint,
       projectEditFingerprint: state.projectEditFingerprint, ...projectMutationContext() }),
     getReferences: () => ({ assets: state.assets, subjects: state.subjects }),
-    onMutation: async (response, context) => {
-      outputMutation(response, { ...context, projectEditMutation: true });
+    onMutation: async (response, context, ownsReceipt) => {
+      outputMutation(response, { ...context, projectEditMutation: true }, ownsReceipt);
       await adoptSavedMedia(state.assets, { assets: Object.entries(response.payloadStates || {}).map(([id, status]) =>
         ({ id, ...status, mediaPayload: response.mediaPayloads?.[id] })) });
-      if (!navigationAuthority.current(context.navigationTicket) || context.projectId !== state.currentProjectId) return;
+      if (!ownsReceipt()) return;
       if (Object.values(response.payloadStates || {}).some(status => status.payloadAvailability)) renderAssets({ refreshManifest: false });
       if (state.projectSequence) {
         for (const subject of response.subjects || [])
@@ -3023,12 +3165,12 @@ async function init() {
         for (const output of state.outputs) output.validation = null;
         markRevisionStale("Reference Assets changed. Generate a new H3 prompt.");
         await workflowPreparation?.invalidateReferences();
-        if (!navigationAuthority.current(context.navigationTicket) || context.projectId !== state.currentProjectId) return;
+        if (!ownsReceipt()) return;
         storyPlanner?.invalidateReferences();
         void savedPrompts?.load();
         state.referenceManifest = null;
         await refreshReferenceManifest();
-        renderOutput();
+        if (ownsReceipt()) renderOutput();
       }
     },
   });

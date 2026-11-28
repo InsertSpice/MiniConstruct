@@ -104,13 +104,14 @@ async def test_route_preserves_partial_and_does_not_complete_on_error(workspace_
 @pytest.mark.asyncio
 async def test_http_backend_error_before_content_is_not_validated_as_empty(workspace_factory):
     transport = httpx.MockTransport(lambda request: httpx.Response(
-        500, text="System message must be at the beginning.", request=request,
+        500, text="SYNTHETIC_PRIVATE: System message must be at the beginning.", request=request,
     ))
     events = [decode_event(raw) async for raw in stream_generation_events(
         request_for(workspace_factory()), lambda settings: OpenAICompatibleClient(settings, transport),
     )]
     errors = [data for event, data in events if event == "error"]
-    assert errors and "System message must be at the beginning" in errors[0]["message"]
+    assert errors and errors[0]["message"] == "LLM endpoint returned HTTP 500."
+    assert "SYNTHETIC_PRIVATE" not in json.dumps(events)
     assert not errors[0]["partial"]
     assert not any(event == "complete" for event, _ in events)
     assert not any(data.get("validation", {}).get("findings", [{}])[0].get("code") == "empty" for event, data in events if event == "complete")
@@ -211,3 +212,46 @@ def test_generate_stream_validation_returns_bounded_field_diagnostics():
     detail = response.json()["detail"]
     assert detail["code"] == "generation_request_invalid" and detail["fields"]
     assert "secret-key" not in response.text and "secret-pixels" not in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial", [False, True])
+async def test_production_streamed_provider_error_is_not_a_completed_prompt(workspace_factory, partial):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        content = 'data: {"choices":[{"delta":{"content":"partial prompt"}}]}\n\n' if partial else ""
+        return httpx.Response(200, text=content + 'data: {"error":{"message":"SYNTHETIC_PRIVATE"}}\n\ndata: [DONE]\n\n')
+
+    transport = httpx.MockTransport(handler)
+    events = [decode_event(raw) async for raw in stream_generation_events(
+        request_for(workspace_factory()), lambda settings: OpenAICompatibleClient(settings, transport),
+    )]
+    assert [data["text"] for event, data in events if event == "delta"] == (["partial prompt"] if partial else [])
+    assert [data["partial"] for event, data in events if event == "error"] == [partial]
+    assert "SYNTHETIC_PRIVATE" not in json.dumps(events)
+    assert not any(event in {"complete", "done"} for event, _ in events)
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_provider_error_in_later_variation_preserves_earlier_completion(workspace_factory):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        content = b'data: {"choices":[{"delta":{"content":"first prompt"}}]}\n\n'
+        failure = b'data: {"error":{"message":"seed is unsupported"}}\n\n'
+        return httpx.Response(200, content=(content if len(calls) == 1 else failure) + b'data: [DONE]\n\n')
+
+    events = [decode_event(raw) async for raw in stream_generation_events(
+        request_for(workspace_factory(), 3),
+        lambda settings: OpenAICompatibleClient(settings, httpx.MockTransport(handler)),
+    )]
+    assert [(data["variation"], data["prompt"]) for event, data in events if event == "complete"] == [(0, "first prompt")]
+    assert events[-1] == ("error", {
+        "variation": 1, "message": "The LLM provider reported an error in its response.", "partial": False,
+    })
+    assert not any(event == "done" for event, _ in events)
+    assert len(calls) == 2

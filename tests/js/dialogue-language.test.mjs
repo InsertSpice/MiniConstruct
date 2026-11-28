@@ -73,6 +73,6 @@ test("Show Instructions requires provider coordination only for uncached nonblan
   assert.equal(await dialogueResolutionNeedsProvider({ ...input, resolution: { ...cached, resolvedText: "" } }), true);
   assert.equal(await dialogueResolutionNeedsProvider({ ...input, resolution: { ...cached, sourceFingerprint: "0".repeat(64) } }), true);
   const app = await readFile(new URL("../../web/js/app.js", import.meta.url), "utf8");
-  assert.match(app, /if \(!await ensureInstructionsDialogue\(authoringPath\)\) return;/);
-  assert.match(app, /const needsProvider = await dialogueResolutionNeedsProvider\(snapshot\);[\s\S]*?await refreshDialogueResolution\(authoringPath\)/);
+  assert.match(app, /if \(!await ensureInstructionsDialogue\(authoringPath, isCurrent\) \|\| !isCurrent\(\)\) return;/);
+  assert.match(app, /const needsProvider = await dialogueResolutionNeedsProvider\(snapshot\);[\s\S]*?await refreshDialogueResolution\(authoringPath, false, undefined, isCurrent\)/);
 });

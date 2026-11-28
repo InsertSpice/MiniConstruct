@@ -858,7 +858,7 @@ async def revise_story_plan(store: ProjectStore, project_id: str, request: Story
         raise LLMBackendError(f"Story Planner revision rejected: {_structured_error(exc)}",
                               category="story_schema") from exc
     except ValueError as exc:
-        raise LLMBackendError(f"Story Planner revision rejected: {exc}", 502) from exc
+        raise LLMBackendError(f"Story Planner revision rejected: {exc}", category="story_authority") from exc
     current = store.read_story_snapshot(project_id)
     if current.fingerprint != snapshot.fingerprint:
         if store._story_revision_fingerprint(current.manifest) != story_authority:

@@ -459,3 +459,65 @@ async def test_deleted_take_cannot_publish_cache_after_disconnect(env, monkeypat
     assert store._read_manifest(directory) == after_deletion
     assert not (directory / "outputs" / "handoffs" / take).exists()
     assert not connection.messages
+
+
+@pytest.mark.parametrize("phase", ["story_snapshot", "handoff_snapshot"])
+async def test_stream_disconnect_during_project_snapshot_never_starts_next_phase(env, monkeypatch, phase):
+    from miniconstruct import generation
+
+    store, _, project, *_ = env
+    project = store.save_project(project.project_id, project.workspace,
+                                 planning={"scenePlan": "The cyclist continues down the street."})
+    before = project.project_fingerprint
+    monkeypatch.setattr("miniconstruct.project_store.default_projects_root", lambda: store.root)
+    gate = Gate()
+    finished = asyncio.Event()
+    calls = []
+    loop_thread = threading.get_ident()
+    if phase == "story_snapshot":
+        owner, name = generation, "_capture_narrative_request"
+    else:
+        owner, name = type(store), "_visual_handoff_snapshot"
+    capture = getattr(owner, name)
+
+    def read(*args, **kwargs):
+        if phase == "handoff_snapshot" and not kwargs.get("materialize"):
+            return capture(*args, **kwargs)
+        assert threading.get_ident() != loop_thread
+        try:
+            return gate.wrap(capture)(*args, **kwargs)
+        finally:
+            gate.loop.call_soon_threadsafe(finished.set)
+
+    async def forbidden_materialization(*args, **kwargs):
+        calls.append("materialize")
+        raise AssertionError("Cancelled snapshot must not start materialization")
+
+    async def forbidden_stream(request):
+        calls.append("stream")
+        yield "unexpected"
+
+    monkeypatch.setattr(owner, name, read)
+    monkeypatch.setattr("miniconstruct.handoff_async.materialize_off_loop", forbidden_materialization)
+    monkeypatch.setattr(routes, "stream_generation_events", forbidden_stream)
+    raw = request_for(env).model_copy(update={"authoring_path": "story"})
+    connection = StreamConnection(raw)
+    task = asyncio.create_task(connection.run())
+    try:
+        await asyncio.wait_for(gate.entered.wait(), 10)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            assert (await asyncio.wait_for(client.get("/api/health"), 10)).status_code == 200
+        connection.disconnect()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+        assert not finished.is_set()
+    finally:
+        gate.release.set()
+        if not task.done():
+            await asyncio.gather(task, return_exceptions=True)
+        if gate.entered.is_set():
+            await asyncio.wait_for(finished.wait(), 10)
+
+    assert not gate.timed_out
+    assert not calls and not connection.messages
+    assert store.load_project(project.project_id).project_fingerprint == before

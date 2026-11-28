@@ -9,7 +9,7 @@ import httpx
 
 from miniconstruct.execution import ExecutionStore, ConfigNotFound, canonical_json
 from miniconstruct.models.takes import RendererJobState, RendererOutput, TakeImport, timestamp
-from miniconstruct.project_store import ProjectStore
+from miniconstruct.project_store import ProjectStore, RenderSubmissionNotFoundError, GenerationNotFoundError
 from miniconstruct import take_store
 
 MAX_JOB_BYTES = 2 * 1024 * 1024
@@ -220,7 +220,7 @@ async def discover_foreground(project_id, generation_id=None, submission_id=None
     store, config = store or ProjectStore(), config or ExecutionStore()
     records = store.active_render_submissions(project_id)
     connections = list(dict.fromkeys(s.connection_id for _, s in records))
-    selected = [connections[(cursor + i) % len(connections)] for i in range(min(4, len(connections)))]
+    selected = [connections[(cursor * 4 + i) % len(connections)] for i in range(min(4, len(connections)))]
     errors, observations, queue_active = [], [], set()
     continuation_changed = False
     async def discover(connection_id):
@@ -250,7 +250,10 @@ async def discover_foreground(project_id, generation_id=None, submission_id=None
     # Unresolved records stay eligible for exact background checks even
     # though they are no longer automatic live-preview candidates.
     unresolved = [{"generationId": gid, "id": str(s.id), "job": {"status": s.job.status}}
-                  for gid, s in records if s.connection_id in selected]
+                  for gid, s in records]
+    if unresolved:
+        offset = cursor % len(unresolved)
+        unresolved = unresolved[offset:] + unresolved[:offset]
     for _ in range(3):
         rows = [summary["watched"], summary["candidate"], *unresolved]
         row = next((r for r in rows if r and r["job"]["status"] not in TERMINAL
@@ -258,8 +261,11 @@ async def discover_foreground(project_id, generation_id=None, submission_id=None
         if row is None:
             break
         checked.add((row["generationId"], row["id"]))
-        submission = store.render_submission(project_id, row["generationId"], row["id"])
         try:
+            submission = store.render_submission(project_id, row["generationId"], row["id"])
+            if submission.job.status in TERMINAL:
+                summary = store.foreground_renders(project_id, generation_id, submission_id, include_revision=True)
+                continue
             connection = config.get("connections", submission.connection_id)
             async with ComfyJobClient(connection, transport=transport) as client:
                 async with asyncio.timeout(10):
@@ -269,8 +275,16 @@ async def discover_foreground(project_id, generation_id=None, submission_id=None
             continuation_changed |= native_changed or current.job.status != submission.job.status
         except (ConfigNotFound, httpx.RequestError, TimeoutError, ReconciliationError):
             errors.append("Exact ComfyUI foreground status is temporarily unavailable; no terminal state was inferred.")
+        except (RenderSubmissionNotFoundError, GenerationNotFoundError):
+            # Suppress only a confirmed disappearance of this exact target.
+            try:
+                store.render_submission(project_id, row["generationId"], row["id"])
+            except (RenderSubmissionNotFoundError, GenerationNotFoundError):
+                pass
+            else:
+                raise
         summary = store.foreground_renders(project_id, generation_id, submission_id, include_revision=True)
-    return {**summary, "discoveryCursor": (cursor + len(selected)) % max(1, len(connections)),
+    return {**summary, "discoveryCursor": (cursor + 1) % 1000001,
             "discoveryError": errors[0] if errors else None, "continuationChanged": continuation_changed}
 
 
@@ -278,7 +292,7 @@ async def reconcile_submission(project_id, generation_id, submission_id, *, outp
                                store=None, config=None, transport=None):
     store, config = store or ProjectStore(), config or ExecutionStore()
     submission = store.render_submission(project_id, generation_id, submission_id)
-    before = submission.job.model_dump(exclude={"last_checked_at"})
+    before = submission.job
     native_changed = store.reconcile_native_status(project_id, generation_id, submission)
     error = None
     try:
@@ -309,6 +323,6 @@ async def reconcile_submission(project_id, generation_id, submission_id, *, outp
         store.update_render_job(project_id, generation_id, submission.id,
             RendererJobState(status="unknown", lastCheckedAt=timestamp(), message=error), expected_job=submission.job)
     current = store.render_submission(project_id, generation_id, submission_id)
-    changed = before != current.job.model_dump(exclude={"last_checked_at"})
+    changed = not before.semantically_equals(current.job)
     return {**store.generation_outputs(project_id, generation_id), "reconciliationError": error,
             "continuationChanged": bool(native_changed or changed)}

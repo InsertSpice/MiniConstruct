@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 from collections import defaultdict
 from dataclasses import dataclass
 
 from miniconstruct.models.subject_numbers import subject_numbers as technical_subject_numbers
 from miniconstruct.h3.prompt_text import mask_literal_text
+from miniconstruct.h3.timeline import SHOT_RE as SHOT_RE, parse_shots, timeline_findings
 from miniconstruct.models.api import ValidationFinding, ValidationResult
 from miniconstruct.models.workspace import (
     DIALOGUE_LANGUAGE_LABELS, AssetKind, DialogueLanguage, H3Mode,
@@ -19,7 +21,6 @@ REF_FIELDS = [
     "overall_soundscape", "non_diegetic_music",
 ]
 FIELD_RE = re.compile(r"(?m)^(?P<name>[a-z_]+):")
-SHOT_RE = re.compile(r"\[Shot\s+(\d+)\](?:\s+At\s+(\d{2}):(\d{2})\.(\d{3}),)?", re.IGNORECASE)
 LABEL_RE = re.compile(r"<(Subject|Picture|Video|Audio)\s+(\d+)>")
 BARE_LABEL_RE = re.compile(r"(?<![<\w])(Subject|Picture|Video|Audio)\s+(\d+)(?![\w>])")
 H3_DIALOGUE_LANGUAGES = {
@@ -66,6 +67,17 @@ def _comparison_scale_picture_numbers(assets: list[ReferenceAsset]) -> list[int]
 def _section_text(text: str, name: str, following_name: str) -> str:
     match = re.search(rf"(?ms)^{name}:\s*(.*?)(?=^{following_name}:)", text)
     return match.group(1) if match else ""
+
+
+def main_description_span(text: str, mode: H3Mode) -> tuple[int, int]:
+    fields = REF_FIELDS if mode == H3Mode.REF2VA else BASE_FIELDS
+    name = "detailed_description" if mode == H3Mode.REF2VA else "integrated_multimodal_description"
+    structural = mask_literal_text(text)
+    header = re.search(rf"(?m)^{name}:", structural)
+    if header is None:
+        return (0, 0)
+    end = re.compile(r"(?m)^(?:" + "|".join(fields[fields.index(name) + 1:]) + "):").search(structural, header.end())
+    return header.end(), end.start() if end else len(text)
 
 
 def _has_comparison_definition(definitions: str, picture: int) -> bool:
@@ -236,11 +248,46 @@ def _dialogue_blocks(main_text: str) -> list[_DialogueBlock]:
     return blocks
 
 
-def _contains_exact_dialogue(main_text: str, line: str) -> bool:
-    tagged = _dialogue_blocks(main_text)
-    # Only one recognized leading H3 language token is syntax. Everything
-    # after it remains exact spoken payload, including literal brackets/quotes.
-    return any(block.tag_state == "recognized" and block.payload.strip() == line.strip() for block in tagged)
+def _dialogue_tag_findings(blocks: list[_DialogueBlock], required_language: str | None) -> list[ValidationFinding]:
+    findings = []
+    if any(block.tag_state == "unsupported" for block in blocks):
+        findings.append(_finding("ERROR", "dialogue_language_tag_invalid", "The leading H3 dialogue language tag is unsupported; use one of the official supported language names."))
+    if any(block.tag_state == "missing" for block in blocks):
+        findings.append(_finding("ERROR", "dialogue_language_tag_missing", "Spoken text must use H3 dialogue syntax <d>[Language] ...</d>; its required supported leading language tag is missing."))
+    if required_language and any(block.language is not None and block.language != required_language for block in blocks):
+        findings.append(_finding("ERROR", "dialogue_language_tag_mismatch", f"H3 dialogue language tag must be {required_language} for this Sequence."))
+    return findings
+
+
+def _exact_dialogue_findings(main_text: str, lines: list[str], required_language: str | None) -> list[ValidationFinding]:
+    positions: defaultdict[str, list[int]] = defaultdict(list)
+    blocks_by_payload: defaultdict[str, list[_DialogueBlock]] = defaultdict(list)
+    for index, block in enumerate(_dialogue_blocks(main_text)):
+        payload = block.payload.strip()
+        positions[payload].append(index)
+        blocks_by_payload[payload].append(block)
+
+    findings = []
+    cursor = 0
+    checked_tags: set[str] = set()
+    for turn, line in enumerate(lines, 1):
+        payload = line.strip()
+        matches = positions.get(payload, [])
+        if payload not in checked_tags:
+            # Check all exact-text matches, even if they are not consumed.
+            findings.extend(_dialogue_tag_findings(blocks_by_payload.get(payload, []), required_language))
+            checked_tags.add(payload)
+        occurrence = bisect_left(matches, cursor)
+        if occurrence < len(matches):
+            cursor = matches[occurrence] + 1
+        elif matches:
+            findings.append(_finding("ERROR", "dialogue_changed",
+                f"Exact dialogue turn {turn} needs a separate H3 dialogue block in authored order: {line}"))
+        elif _contains_dialogue_outside_blocks(main_text, line):
+            findings.append(_finding("ERROR", "dialogue_language_tag_missing", "Exact spoken text appears outside an H3 dialogue block; use <d>[Language] exact spoken payload</d>."))
+        else:
+            findings.append(_finding("ERROR", "dialogue_changed", f"Exact dialogue was not preserved: {line}"))
+    return findings
 
 
 def _contains_dialogue_outside_blocks(main_text: str, line: str) -> bool:
@@ -295,40 +342,42 @@ def _subject_is_explicitly_offscreen(shot_text: str, subject: int) -> bool:
     if not occurrences:
         return False
     marker = r"(?:explicitly\s+)?off[- ]screen"
+    after = re.compile(
+        rf"\s*(?:\(S\d+\)\s*)?[, (]*\s*(?:who\s+)?"
+        rf"(?:(?:is|remains|stays|kept|shown|speaks|calls|whispers)\s+)?{marker}\b", re.IGNORECASE,
+    )
+    before = re.compile(rf"\b{marker}\s*,?\s*$", re.IGNORECASE)
     return all(
-        re.search(
-            rf"{label}[^.\n]{{0,80}}\b(?:who\s+)?(?:is|remains|stays|kept|shown)\s+{marker}\b",
-            shot_text[max(0, match.start() - 12):match.end() + 100], re.IGNORECASE,
-        )
-        or re.search(rf"{label}\s*(?:,\s*|\(\s*)?{marker}\b", shot_text[match.start():match.end() + 32], re.IGNORECASE)
-        or re.search(rf"\b{marker}\s+{label}", shot_text[max(0, match.start() - 24):match.end() + 12], re.IGNORECASE)
+        after.match(shot_text, match.end()) or before.search(shot_text, max(0, match.start() - 32), match.start())
         for match in occurrences
     )
 
 
+def retention_appearances(retention_text: str):
+    for match in RETENTION_SUBJECT_RE.finditer(retention_text):
+        for shot in RETENTION_SHOT_RE.findall(match["shots"]):
+            yield int(match["subject"]), int(shot)
+
+
 def _retention_visibility_findings(retention_text: str, shot_blocks: dict[int, str]) -> list[ValidationFinding]:
     findings: list[ValidationFinding] = []
-    for match in RETENTION_SUBJECT_RE.finditer(retention_text):
-        subject = int(match.group("subject"))
-        for shot_text in RETENTION_SHOT_RE.findall(match.group("shots")):
-            shot = int(shot_text)
-            block = shot_blocks.get(shot)
-            if block is None:
-                findings.append(_finding(
-                    "ERROR", "retention_unknown_shot",
-                    f"Retention analysis lists Subject {subject} in Shot {shot}, but Shot {shot} does not exist.",
-                ))
-                continue
-            if not re.search(rf"<Subject\s+{subject}>", block, re.IGNORECASE):
-                findings.append(_finding(
-                    "ERROR", "retention_subject_not_in_shot",
-                    f"Retention analysis lists Subject {subject} in Shot {shot}, but that shot has no <Subject {subject}> reference.",
-                ))
-            elif _subject_is_explicitly_offscreen(block, subject):
-                findings.append(_finding(
-                    "ERROR", "retention_subject_offscreen",
-                    f"Retention analysis lists Subject {subject} in Shot {shot}, but that Subject is explicitly off-screen there.",
-                ))
+    for subject, shot in retention_appearances(retention_text):
+        block = shot_blocks.get(shot)
+        if block is None:
+            findings.append(_finding(
+                "ERROR", "retention_unknown_shot",
+                f"Retention analysis lists Subject {subject} in Shot {shot}, but Shot {shot} does not exist.",
+            ))
+        elif not re.search(rf"<Subject\s+{subject}>", block, re.IGNORECASE):
+            findings.append(_finding(
+                "ERROR", "retention_subject_not_in_shot",
+                f"Retention analysis lists Subject {subject} in Shot {shot}, but that shot has no <Subject {subject}> reference.",
+            ))
+        elif _subject_is_explicitly_offscreen(block, subject):
+            findings.append(_finding(
+                "ERROR", "retention_subject_offscreen",
+                f"Retention analysis lists Subject {subject} in Shot {shot}, but that Subject is explicitly off-screen there.",
+            ))
     return findings
 
 
@@ -340,7 +389,7 @@ def validate_prompt(
     dialogue: str = "",
     expected_shots: int | None = None,
     dialogue_language: str = "as_written",
-    *, native_i2va: bool = False,
+    *, native_i2va: bool = False, dialogue_payload_available: bool = True,
 ) -> ValidationResult:
     assets = assets or []
     findings: list[ValidationFinding] = []
@@ -410,28 +459,17 @@ def validate_prompt(
     elif mode == H3Mode.T2VA and first_line.startswith("How the reference pictures align"):
         findings.append(_finding("ERROR", "unexpected_alignment", "T2VA must not include a keyframe alignment instruction."))
 
-    main_field = "detailed_description" if mode == H3Mode.REF2VA else "integrated_multimodal_description"
-    main_start_match = re.search(rf"(?m)^{main_field}:\s*", text)
-    main_text = ""
-    if main_start_match:
-        main_end = len(text)
-        for field in expected[expected.index(main_field) + 1:]:
-            match = re.search(rf"(?m)^{field}:\s*", text[main_start_match.end():])
-            if match:
-                main_end = main_start_match.end() + match.start()
-                break
-        main_text = text[main_start_match.end():main_end]
-    shots = list(SHOT_RE.finditer(main_text))
+    main_start, main_end = main_description_span(text, mode)
+    main_text = text[main_start:main_end]
+    shots = parse_shots(main_text)
+    structural_main = mask_literal_text(main_text)
     shot_blocks = {
-        int(match.group(1)): main_text[match.end():shots[index + 1].start() if index + 1 < len(shots) else len(main_text)]
-        for index, match in enumerate(shots)
+        shot.number: structural_main[shot.body_start:shot.body_end] for shot in shots
     }
-    if not shots or int(shots[0].group(1)) != 1:
+    if not shots or shots[0].number != 1:
         findings.append(_finding("ERROR", "missing_shot_1", "The main description must begin with [Shot 1]."))
     else:
-        if shots[0].group(2) is not None:
-            findings.append(_finding("ERROR", "shot_1_timestamp", "Shot 1 must not have a timestamp."))
-        numbers = [int(match.group(1)) for match in shots]
+        numbers = [shot.number for shot in shots]
         if numbers != list(range(1, len(numbers) + 1)):
             findings.append(_finding("ERROR", "shot_sequence", "Shot numbers must be sequential from Shot 1."))
         if expected_shots is not None and len(shots) != expected_shots:
@@ -447,25 +485,15 @@ def validate_prompt(
             findings.append(_finding("ERROR", "final_shot_alignment", "FL2VA Picture 2 must belong to the actual final shot."))
         if mode == H3Mode.L2VA and f"<Picture 1> (from [Shot {len(shots)}])" not in first_line:
             findings.append(_finding("ERROR", "final_shot_alignment", "L2VA Picture 1 must belong to the actual final shot."))
-        previous = -1.0
-        for index, match in enumerate(shots[1:], 2):
-            if match.group(2) is None:
-                findings.append(_finding("ERROR", "missing_shot_time", f"Shot {index} requires an MM:SS.mmm cut time."))
-                continue
-            timestamp = int(match.group(2)) * 60 + int(match.group(3)) + int(match.group(4)) / 1000
-            if timestamp <= previous:
-                findings.append(_finding("ERROR", "shot_time_order", "Later-shot timestamps must be strictly increasing."))
-            if timestamp >= duration_seconds:
-                findings.append(_finding("ERROR", "shot_outside_duration", f"Shot {index} begins outside the {duration_seconds:.2f}s target duration."))
-            previous = timestamp
+    findings.extend(timeline_findings(shots, duration_seconds))
 
     limits = _asset_label_limits(assets)
     defined_subjects = {
         int(match.group(1))
-        for match in re.finditer(r"(?m)^<Subject\s+(\d+)>\s+is\b", text)
+        for match in re.finditer(r"(?m)^<Subject\s+(\d+)>\s+is\b", label_text)
     }
     seen_dangling: set[tuple[str, int]] = set()
-    for kind, number_text in LABEL_RE.findall(text):
+    for kind, number_text in LABEL_RE.findall(label_text):
         number = int(number_text)
         if kind == "Subject":
             if mode == H3Mode.REF2VA and number not in defined_subjects and (kind, number) not in seen_dangling:
@@ -477,7 +505,7 @@ def validate_prompt(
 
     if mode == H3Mode.REF2VA:
         definitions = _section_text(text, "subject_definitions", "summary")
-        retention = _section_text(text, "retention_analysis", "detailed_description")
+        retention = _section_text(mask_literal_text(text), "retention_analysis", "detailed_description")
         for picture in _comparison_scale_picture_numbers(assets):
             label = f"<Picture {picture}>"
             if not _has_comparison_definition(definitions, picture):
@@ -530,30 +558,25 @@ def validate_prompt(
         DIALOGUE_LANGUAGE_LABELS[selected_language]
         if selected_language != DialogueLanguage.AS_WRITTEN else None
     )
-    for line in _dialogue_lines(dialogue):
-        blocks = _dialogue_blocks(main_text)
-        matching = [block for block in blocks if block.payload.strip() == line.strip()]
-        if matching and any(block.tag_state == "unsupported" for block in matching):
-            findings.append(_finding("ERROR", "dialogue_language_tag_invalid", "The leading H3 dialogue language tag is unsupported; use one of the official supported language names."))
-        if matching and any(block.tag_state == "missing" for block in matching):
-            findings.append(_finding("ERROR", "dialogue_language_tag_missing", "Exact spoken text must use H3 dialogue syntax <d>[Language] ...</d>; its required supported leading language tag is missing."))
-        if required_language and any(block.language is not None and block.language != required_language for block in matching):
-            findings.append(_finding("ERROR", "dialogue_language_tag_mismatch", f"H3 dialogue language tag must be {required_language} for this Sequence."))
-        if matching:
-            continue
-        if _contains_dialogue_outside_blocks(main_text, line):
-            findings.append(_finding("ERROR", "dialogue_language_tag_missing", "Exact spoken text appears outside an H3 dialogue block; use <d>[Language] exact spoken payload</d>."))
-        elif not _contains_exact_dialogue(main_text, line):
-            findings.append(_finding("ERROR", "dialogue_changed", f"Exact dialogue was not preserved: {line}"))
+    if not dialogue_payload_available:
+        # The target language is known even when its exact spoken words are not.
+        findings.extend(_dialogue_tag_findings(_dialogue_blocks(main_text), required_language))
+    else:
+        lines = _dialogue_lines(dialogue)
+        if lines:
+            findings.extend(_exact_dialogue_findings(main_text, lines, required_language))
 
     if not findings:
         findings.append(_finding("INFO", "structure_ok", "Required H3 structure and explicit invariants passed."))
     return ValidationResult(valid=not any(item.severity == "ERROR" for item in findings), findings=findings)
 
 
-def validate_workspace_prompt(prompt: str, workspace: Workspace) -> ValidationResult:
-    result = validate_prompt(prompt, workspace.mode, workspace.duration_seconds, workspace.assets, workspace.dialogue, workspace.shots, workspace.dialogue_language.value,
-                             native_i2va=workspace._native_i2va)
+def validate_workspace_prompt(
+    prompt: str, workspace: Workspace, *, dialogue_payload_available: bool = True,
+) -> ValidationResult:
+    result = validate_prompt(prompt, workspace.mode, workspace.duration_seconds, workspace.assets, workspace.dialogue,
+                             workspace.shots, workspace.dialogue_language.value, native_i2va=workspace._native_i2va,
+                             dialogue_payload_available=dialogue_payload_available)
     if workspace.mode != H3Mode.REF2VA:
         return result
     definitions_match = re.search(r"(?ms)^subject_definitions:\s*(.*?)(?=^summary:)", prompt)
@@ -582,6 +605,13 @@ def validate_workspace_prompt(prompt: str, workspace: Workspace) -> ValidationRe
                 "ERROR", "identity_reference_missing",
                 f"<Subject {subject_number}> must cite identity provenance {label} inside its definition.",
             ))
+    if identity_only_numbers - identity_subjects.keys():
+        result.findings[:] = [item for item in result.findings if item.code != "structure_ok"]
+        result.findings.append(_finding(
+            "WARNING", "identity_subject_registry_unavailable",
+            "Identity Picture citation checks were skipped for Pictures without a supplied Subject mapping.",
+            category="workspace_consistency",
+        ))
     if definitions:
         for match in re.finditer(r"(?m)^<Picture\s+(\d+)>[^\n]*", definitions):
             number = int(match.group(1))
@@ -594,7 +624,7 @@ def validate_workspace_prompt(prompt: str, workspace: Workspace) -> ValidationRe
                 ))
     retention_match = re.search(r"(?ms)^retention_analysis:\s*(.*?)(?=^detailed_description:)", prompt)
     if retention_match:
-        for match in re.finditer(r"(?m)^<Picture\s+(\d+)>[^\n]*", retention_match.group(1)):
+        for match in re.finditer(r"(?m)^<Picture\s+(\d+)>[^\n]*", mask_literal_text(retention_match.group(1))):
             number = int(match.group(1))
             if number in identity_only_numbers:
                 result.findings.append(_finding(
@@ -604,4 +634,19 @@ def validate_workspace_prompt(prompt: str, workspace: Workspace) -> ValidationRe
     if any(item.severity == "ERROR" for item in result.findings):
         result.valid = False
         result.findings[:] = [item for item in result.findings if item.code != "structure_ok"]
+    return result
+
+
+def validate_inspection_prompt(
+    prompt: str, workspace: Workspace, *, dialogue_payload_available: bool,
+) -> ValidationResult:
+    """Use the shared validator with the current-only Spoken Output warning."""
+    result = validate_workspace_prompt(prompt, workspace, dialogue_payload_available=dialogue_payload_available)
+    if not dialogue_payload_available:
+        result.findings[:] = [finding for finding in result.findings if finding.code != "structure_ok"]
+        result.findings.append(_finding(
+            "WARNING", "spoken_output_unavailable",
+            "Current resolved Spoken Output is missing or stale; exact translated-dialogue comparison was skipped.",
+            category="workspace_consistency",
+        ))
     return result

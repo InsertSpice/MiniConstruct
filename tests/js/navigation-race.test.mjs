@@ -63,6 +63,21 @@ function fixture() {
   return { sandbox, state, calls, loads, activations, operations, element };
 }
 
+test("adopting a legacy Project supersedes tickets captured during the load in an unsaved workspace", async () => {
+  const f = fixture();
+  Object.assign(f.state, { currentProjectId: null, activeGenerationId: null, activeProjectType: "unsaved" });
+  const legacy = deferred();
+  f.sandbox.getLegacyProject = () => legacy.promise;
+  f.sandbox.setEphemeralSequence = () => { f.state.activeGenerationId = null; };
+  f.element.value = "legacy:legacy-id";
+  const opening = f.sandbox.loadSelectedProject();
+  const pendingReference = f.sandbox.navigationAuthority.capture(null, null);
+  legacy.resolve(project("legacy-id"));
+  await opening;
+  assert.equal(f.state.currentLegacyProjectId, "legacy-id");
+  assert.equal(f.sandbox.navigationAuthority.ownsContext(pendingReference, null, null), false);
+});
+
 test("Project B load supersedes an in-flight Generation switch from Project A", async () => {
   const f = fixture();
   const oldSwitch = f.sandbox.switchGeneration("A-g2");

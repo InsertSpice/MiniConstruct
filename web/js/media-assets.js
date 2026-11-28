@@ -1,10 +1,34 @@
 import { pictureDigest } from "./reference-authority.js";
 import { api } from "./api.js";
 
-export async function readMediaReference(file, kind, readDuration) {
-  const mediaPayload = await api.uploadMedia(file, kind);
+const mediaMimeByExtension = {
+  mp4: "video/mp4", mov: "video/quicktime", webm: "video/webm",
+  mkv: "video/x-matroska", m4v: "video/mp4", avi: "video/x-msvideo",
+  wav: "audio/wav", mp3: "audio/mpeg", m4a: "audio/mp4", aac: "audio/aac",
+  ogg: "audio/ogg", flac: "audio/flac", opus: "audio/ogg",
+};
+
+export function classifyAssetFile(file) {
+  // Match the media upload route's base MIME type for persisted payload identity.
+  let mimeType = file.type.split(";", 1)[0].trim().toLowerCase();
+  if (!mimeType || mimeType === "application/octet-stream") {
+    const dot = file.name.lastIndexOf(".");
+    if (dot === -1) return null;
+    const extension = file.name.slice(dot + 1).toLowerCase();
+    if (["jpg", "jpeg", "png", "webp", "gif", "avif", "bmp"].includes(extension)) return { kind: "image" };
+    if (!Object.hasOwn(mediaMimeByExtension, extension)) return null;
+    mimeType = mediaMimeByExtension[extension];
+  }
+  for (const kind of ["image", "video", "audio"]) {
+    if (mimeType.startsWith(`${kind}/`)) return { kind, mimeType };
+  }
+  return null;
+}
+
+export async function readMediaReference(file, { kind, mimeType }, readDuration) {
+  const mediaPayload = await api.uploadMedia(file, kind, mimeType);
   const durationSeconds = await readDuration(file, kind);
-  return { filename: file.name, mimeType: file.type || `${kind}/unknown`, durationSeconds, mediaPayload };
+  return { filename: file.name, mimeType, durationSeconds, mediaPayload };
 }
 
 export function mediaPayloadStatus(asset) {
